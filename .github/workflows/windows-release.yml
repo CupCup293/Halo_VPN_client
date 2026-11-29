@@ -23,6 +23,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --test "test/*.test.cjs"
+      - name: Cache Windows code-signing tools
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA 'electron-builder/Cache/winCodeSign'
+          $archive = Join-Path $env:RUNNER_TEMP 'winCodeSign.7z'
+          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z' -OutFile $archive
+          & node_modules/7zip-bin/win/x64/7za.exe x -y '-x!darwin' $archive "-o$cache/winCodeSign-2.6.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: npm run dist -- --publish never
       - name: Verify setup and write checksum
         shell: pwsh
@@ -30,7 +38,7 @@ jobs:
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $name = "Halo-Setup-$version.exe"
           $setup = Get-Item "release/$name" -ErrorAction Stop
-          if ($setup.Length -lt 1MB) { throw 'Installer is incomplete' }
+          if ($setup.Length -lt 1MB -or $setup.VersionInfo.ProductVersion -ne $version) { throw 'Installer version or size is invalid' }
           $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
       - uses: actions/upload-artifact@v4
