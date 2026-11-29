@@ -4,6 +4,7 @@ const yaml = require('js-yaml');
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
 const UPLINKS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET' };
+const { CHANNELS } = require('./network-diagnostics.cjs');
 // Адрес замера пинга. gstatic через многие VPN-узлы не открывается (таймаут у всех), Cloudflare отвечает стабильно.
 const TEST_URL = 'https://cp.cloudflare.com/generate_204';
 
@@ -75,8 +76,8 @@ function andProcess(processName, matcher) {
   return `AND,((PROCESS-NAME,${processName}),(${clean})),${VPN}`;
 }
 
-function uniqueNames(proxies) {
-  const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), 'DIRECT', 'REJECT']);
+function uniqueNames(proxies, reserved = []) {
+  const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), ...reserved, 'DIRECT', 'REJECT']);
   return proxies.map((p) => {
     const base = String(p.name || `${p.server}:${p.port}`).trim();
     let name = base;
@@ -87,7 +88,16 @@ function uniqueNames(proxies) {
 }
 
 /** Правила маршрутизации в порядке приоритета (первое совпадение выигрывает). */
-function buildRules({ settings, appRules = [], userSites = [], uplinks = {} }) {
+function adapterFor(rule, uplinks, adapters) {
+  if (!rule.adapterId) return uplinks[rule.action];
+  return adapters.find((adapter) => adapter.kind === rule.action && adapter.ready && adapter.adapterId === rule.adapterId);
+}
+
+function adapterOutbound(rule) {
+  return rule.adapterId ? `HALO-ADAPTER-${rule.adapterId}` : UPLINKS[rule.action];
+}
+
+function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, adapters = [] }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const rules = [];
 
@@ -95,7 +105,7 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {} }) {
     if (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id) {
       rules.push(`PROCESS-NAME,${rule.process},REJECT`);
     } else if (Object.hasOwn(UPLINKS, rule.action)) {
-      rules.push(`PROCESS-NAME,${rule.process},${uplinks[rule.action]?.interfaceName ? UPLINKS[rule.action] : 'REJECT'}`);
+      rules.push(`PROCESS-NAME,${rule.process},${adapterFor(rule, uplinks, adapters)?.interfaceName ? adapterOutbound(rule) : 'REJECT'}`);
     }
   }
 
@@ -159,14 +169,25 @@ const RU_EXIT = /\u{1F1F7}\u{1F1FA}|росси|(^|[^а-яё])рф([^а-яё]|$)|
 const isRuExit = (name) => RU_EXIT.test(name);
 
 /** Возвращает объект конфига mihomo. */
-function buildConfig({ proxies, settings, appRules = [], userSites = [], controller, bindInterface, uplinks = {} }) {
+function buildConfig({ proxies, settings, appRules = [], userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
-  const list = uniqueNames(proxies || []);
+  const bindings = new Map();
+  for (const [kind, name] of Object.entries(UPLINKS)) {
+    if (uplinks[kind]?.interfaceName && (probePorts[kind] || appRules.some((rule) => rule.action === kind && !rule.adapterId))) {
+      bindings.set(name, uplinks[kind]);
+    }
+  }
+  for (const rule of appRules) {
+    if (!Object.hasOwn(UPLINKS, rule.action) || !rule.adapterId) continue;
+    const adapter = adapterFor(rule, uplinks, adapters);
+    if (adapter) bindings.set(adapterOutbound(rule), adapter);
+  }
+  const list = uniqueNames(proxies || [], bindings.keys());
   const names = list.map((p) => p.name);
   const autoNames = names.filter((n) => !isRuExit(n));
-  const directUplinks = Object.entries(UPLINKS)
-    .filter(([kind]) => uplinks[kind]?.interfaceName && appRules.some((rule) => rule.action === kind))
-    .map(([kind, name]) => ({ name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': uplinks[kind].interfaceName }));
+  const directUplinks = [...bindings].map(([name, adapter]) => ({
+    name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': adapter.interfaceName,
+  }));
 
   const blockedSites = ['ru-blocked'];
   for (const [id, cat] of Object.entries(CATEGORIES)) {
@@ -215,8 +236,16 @@ function buildConfig({ proxies, settings, appRules = [], userSites = [], control
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
       { name: AUTO, type: 'url-test', proxies: autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
     ],
-    rules: buildRules({ settings: s, appRules, userSites, uplinks }),
+    rules: buildRules({ settings: s, appRules, userSites, uplinks, adapters }),
   };
+  if (Object.keys(probePorts).length) {
+    cfg.listeners = Object.entries(probePorts)
+      .filter(([kind]) => kind === 'vpn' ? names.length : bindings.has(CHANNELS[kind]))
+      .map(([kind, port]) => ({
+        name: `halo-probe-${kind}`, type: 'http', listen: '127.0.0.1', port, proxy: CHANNELS[kind],
+        users: [{ username: 'halo-check', password: controller.secret }],
+      }));
+  }
 
   // Рядом работает чужой TUN: выпускаем трафик прямо через сетевую карту, иначе «напрямую» уйдёт в чужой VPN.
   if (bindInterface) cfg['interface-name'] = bindInterface;
@@ -239,4 +268,4 @@ function toYaml(cfg) {
   return yaml.dump(cfg, { lineWidth: -1, noRefs: true, quotingType: '"' });
 }
 
-module.exports = { buildConfig, buildRules, toYaml, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, isRuExit };
+module.exports = { buildConfig, buildRules, toYaml, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, isRuExit, adapterFor };

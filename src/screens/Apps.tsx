@@ -1,7 +1,9 @@
 // Приложения: раздельное туннелирование по процессам.
 import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useState } from 'react';
-import type { AppAction, AppRule, WifiNetwork } from '../api';
+import { halo, type AppAction, type AppRule, type NetworkAdapter, type RouteObservation, type WifiNetwork } from '../api';
+import { ExitChecks } from '../components/ExitChecks';
+import { RouteDetails } from '../components/RouteDetails';
 import { Icon, Segmented, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 
@@ -26,7 +28,9 @@ export function Apps() {
   const [running, setRunning] = useState<RunningApp[] | null>(null);
   const [installed, setInstalled] = useState<RunningApp[] | null>(null);
   const [q, setQ] = useState('');
-  const [settingsProcess, setSettingsProcess] = useState<string | null>(null);
+  const [settingsProcess, setSettingsProcess] = useState<string | null>(() => sessionStorage.getItem('halo:edit-rule'));
+  const [localAdapters, setLocalAdapters] = useState<NetworkAdapter[]>([]);
+  const [observation, setObservation] = useState<{ process: string; route: RouteObservation | null }>();
   const [wifi, setWifi] = useState<WifiNetwork | null | undefined>();
 
   useEffect(() => {
@@ -35,12 +39,23 @@ export function Apps() {
   }, [tab, running, installed, run]);
 
   useEffect(() => {
+    sessionStorage.removeItem('halo:edit-rule');
+  }, []);
+
+  useEffect(() => {
     if (!settingsProcess) return;
     let cancelled = false;
     run<WifiNetwork | null>('apps:wifi').then((network) => {
       if (!cancelled) setWifi(network ?? null);
     });
-    return () => { cancelled = true; };
+    run<NetworkAdapter[]>('apps:adapters').then((result) => {
+      if (!cancelled) setLocalAdapters(result || []);
+    });
+    const observe = () => halo.call<RouteObservation | null>('apps:observed', settingsProcess)
+      .then((route) => { if (!cancelled) setObservation({ process: settingsProcess, route }); }).catch(() => {});
+    void observe();
+    const interval = setInterval(observe, 1500);
+    return () => { cancelled = true; clearInterval(interval); };
   }, [settingsProcess, run]);
 
   if (!state) return null;
@@ -69,6 +84,10 @@ export function Apps() {
       : (external || []).map((a) => ({ ...a, action: ruleOf(a.process)?.action || ('rules' as AppAction) }));
   const query = q.trim().toLowerCase();
   const list = source.filter((a) => !query || a.name.toLowerCase().includes(query) || a.process.toLowerCase().includes(query));
+  const selected = rules.find((rule) => rule.process === settingsProcess);
+  const lastRoute = observation?.process === settingsProcess ? observation?.route : null;
+  const adapters = state.connected ? state.adapters || [] : localAdapters;
+  const selectedAdapters = adapters.filter((adapter) => adapter.kind === selected?.action);
 
   return (
     <div className="screen">
@@ -110,6 +129,19 @@ export function Apps() {
         </button>
       </div>
 
+      <ExitChecks connected={state.connected} />
+      <details className="card">
+        <summary>События сети · {state.networkEvents?.length || 0}</summary>
+        <div className="col scroll app-network-events">
+          <button className="btn sm" disabled={!state.networkEvents?.length} onClick={() => run('apps:network-events:clear')}>Очистить журнал</button>
+          {[...(state.networkEvents || [])].reverse().map((event, index) => (
+            <span key={`${event.at}-${index}`}>
+              {new Date(event.at).toLocaleString()} · {event.process} · {event.message}{event.network && ` · ${event.network}`}
+            </span>
+          ))}
+        </div>
+      </details>
+
       <div className="card list-card grow-card scroll">
         {tab !== 'saved' && !external ? (
           <div className="empty">
@@ -140,6 +172,31 @@ export function Apps() {
                     </>
                   )}
                   </div>
+                  {tab === 'saved' && settingsProcess === a.process && (
+                    <div className="note app-network-settings col">
+                      <b>Выбрано · {ACTIONS.find(({ value }) => value === a.action)?.label || 'Блокировка'}</b>
+                      {lastRoute ? <RouteDetails route={lastRoute} /> : <span>Ожидаем трафик {a.name}</span>}
+                      {lastRoute && a.routeUpdatedAt && (Date.parse(lastRoute.start || '') || lastRoute.observedAt) < a.routeUpdatedAt
+                        ? <span className="muted">Это соединение открыто до изменения правила. Ожидаем новый трафик.</span> : null}
+                      {(a.action === 'wifi' || a.action === 'ethernet') && (
+                        <label>
+                          Адаптер{' '}
+                          <select className="btn sm" value={a.adapterId || ''} onChange={(event) => run('apps:rule', { ...a, adapterId: event.target.value || null })}>
+                            <option value="">Автоматически</option>
+                            {a.adapterId && !selectedAdapters.some((adapter) => adapter.adapterId === a.adapterId) && <option value={a.adapterId}>Сохранённый адаптер недоступен</option>}
+                            {selectedAdapters.map((adapter) => (
+                              <option value={adapter.adapterId} key={adapter.adapterId}>
+                                {adapter.interfaceName}{adapter.ready ? '' : adapter.up ? ' · нет маршрута' : ' · отключён'}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      {state.networkEvents?.filter((event) => event.process.toLowerCase() === a.process.toLowerCase()).slice(-3).reverse().map((event, index) => (
+                        <span className="muted" key={`${event.at}-${index}`}>{new Date(event.at).toLocaleTimeString()} · {event.message}</span>
+                      ))}
+                    </div>
+                  )}
                   {tab === 'saved' && settingsProcess === a.process && (
                     <div className="note app-network-settings">
                       <div className="grow col">

@@ -4,9 +4,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
-const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL } = require('./config.cjs');
+const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks } = require('./system.cjs');
+const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ServiceClient } = require('./service.cjs');
 const { circlePng } = require('./icon.cjs');
 
@@ -30,6 +31,11 @@ let conflicts = [];
 let bindInterface = null;
 let currentNode = null;
 let uplinks = {};
+let adapters = [];
+let appliedConfig;
+let probePorts = {};
+let activeObservations = new Map();
+const appObservations = new Map();
 let appNetworkQueue = Promise.resolve();
 const pendingAppConnections = new Set();
 const notified = new Map();
@@ -59,6 +65,8 @@ function publicState() {
     service: serviceInfo,
     conflicts,
     uplinks,
+    adapters,
+    networkEvents: d.networkEvents,
   };
 }
 
@@ -67,10 +75,9 @@ function broadcast() {
   updateTray();
 }
 
-function currentConfigYaml() {
+function currentConfig() {
   const profile = store.activeProfile;
-  return toYaml(
-    buildConfig({
+  return buildConfig({
       proxies: profile ? profile.proxies : [],
       settings: store.data.settings,
       appRules: store.data.appRules,
@@ -78,13 +85,20 @@ function currentConfigYaml() {
       controller: core.controller,
       bindInterface,
       uplinks,
-    }),
-  );
+      adapters,
+      probePorts,
+  });
+}
+
+function currentConfigYaml() {
+  return toYaml(currentConfig());
 }
 
 async function applyConfig() {
-  core.writeConfig(currentConfigYaml());
+  const next = currentConfig();
+  core.writeConfig(toYaml(next));
   if (core.running) await core.reload();
+  appliedConfig = next;
 }
 
 function queueAppNetwork(task) {
@@ -96,36 +110,89 @@ function queueAppNetwork(task) {
 async function closeAppConnections(processes) {
   if (!core.running || processes.size === 0) return;
   const { connections = [] } = (await core.api('GET', '/connections')) || {};
-  await Promise.all(connections.filter(({ metadata, rule, rulePayload }) => {
-    const process = metadata?.process || metadata?.processPath || '';
-    return processes.has(path.win32.basename(process).toLowerCase())
-      || (rule === 'ProcessName' && processes.has(rulePayload?.toLowerCase()));
-  }).map(({ id }) => core.api('DELETE', `/connections/${encodeURIComponent(id)}`)));
+  const affected = connections.filter((connection) => processes.has(connectionProcess(connection)));
+  await Promise.all(affected.map(({ id }) => core.api('DELETE', `/connections/${encodeURIComponent(id)}`)));
+}
+
+function networkEvents(events) {
+  if (!events.length) return;
+  const at = Date.now();
+  store.data.networkEvents = [...store.data.networkEvents, ...events.map((event) => ({ ...event, at }))].slice(-250);
+  store.save();
+}
+
+async function readConnections() {
+  if (!core.running) return { connections: [] };
+  const result = await core.api('GET', '/connections');
+  const seen = new Map();
+  for (const connection of result?.connections || []) {
+    const process = connectionProcess(connection);
+    const observation = activeObservations.get(connection.id) || observedRoute(connection, appliedConfig);
+    connection.observation = observation;
+    connection.process = process;
+    seen.set(connection.id, observation);
+    if (!process) continue;
+    const previous = appObservations.get(process);
+    const start = Date.parse(observation.start) || observation.observedAt;
+    if (previous && (Date.parse(previous.start) || previous.observedAt) >= start) continue;
+    appObservations.delete(process);
+    appObservations.set(process, observation);
+    if (appObservations.size > 500) appObservations.delete(appObservations.keys().next().value);
+  }
+  activeObservations = seen;
+  return result || { connections: [] };
 }
 
 function refreshAppNetwork(changedProcess) {
   return queueAppNetwork(async () => {
     const rules = store.data.appRules.filter(hasNetworkRule);
     const previous = uplinks;
-    const next = rules.length ? await currentUplinks() : {};
-    const changed = (kind) => previous[kind]?.id !== next[kind]?.id || previous[kind]?.interfaceName !== next[kind]?.interfaceName;
+    const previousAdapters = adapters;
+    const nextAdapters = await currentAdapters();
+    const next = bestUplinks(nextAdapters);
+    const key = (adapter) => adapter && `${adapter.adapterId}/${adapter.id}/${adapter.interfaceName}`;
+    const changed = (kind) => key(previous[kind]) !== key(next[kind]);
+    const events = [];
     for (const rule of rules) {
-      if ((rule.trustedWifi && changed('wifi')) || changed(rule.action)) {
+      const wasTrusted = rule.trustedWifi?.id === previous.wifi?.id;
+      const isTrusted = rule.trustedWifi?.id === next.wifi?.id;
+      const oldRoute = adapterFor(rule, previous, previousAdapters);
+      const newRoute = adapterFor(rule, next, nextAdapters);
+      if ((rule.trustedWifi && wasTrusted !== isTrusted) || key(oldRoute) !== key(newRoute)) {
         pendingAppConnections.add(rule.process.toLowerCase());
+        if (rule.trustedWifi && wasTrusted !== isTrusted) {
+          events.push({ process: rule.process, network: rule.trustedWifi.name, message: isTrusted ? 'Доверенная сеть снова доступна' : 'Доверенная сеть потеряна. Применена блокировка' });
+        } else if (key(oldRoute) !== key(newRoute)) {
+          events.push({ process: rule.process, network: newRoute?.interfaceName || oldRoute?.interfaceName, message: newRoute ? 'Применён маршрут через адаптер' : 'Адаптер недоступен. Применена блокировка' });
+        }
       }
     }
     if (changedProcess) pendingAppConnections.add(changedProcess.toLowerCase());
-    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0) return;
+    const adaptersChanged = JSON.stringify(previousAdapters) !== JSON.stringify(nextAdapters);
+    adapters = nextAdapters;
+    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0) {
+      if (adaptersChanged) broadcast();
+      return;
+    }
     uplinks = next;
     try {
       await applyConfig();
     } catch (error) {
       uplinks = previous;
+      adapters = previousAdapters;
       throw error;
     }
-    broadcast();
-    await closeAppConnections(pendingAppConnections);
-    pendingAppConnections.clear();
+    if (connected) networkEvents(events);
+    const processes = [...pendingAppConnections];
+    try {
+      await closeAppConnections(pendingAppConnections);
+      pendingAppConnections.clear();
+    } catch (error) {
+      if (connected) networkEvents(processes.map((process) => ({ process, message: 'Не удалось подтвердить закрытие открытых соединений' })));
+      throw error;
+    } finally {
+      broadcast();
+    }
   });
 }
 
@@ -157,9 +224,13 @@ async function connect() {
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
   if (s.tun && !(await canTun())) throw needAdminError();
+  if (process.platform === 'win32') {
+    const ports = await Promise.all(Object.keys(CHANNELS).map(freePort));
+    probePorts = Object.fromEntries(Object.keys(CHANNELS).map((kind, index) => [kind, ports[index]]));
+  }
   await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
-  core.writeConfig(currentConfigYaml());
+  await applyConfig();
   await core.start();
   if (s.systemProxy) {
     await setSystemProxy(true, s.mixedPort);
@@ -176,6 +247,7 @@ async function disconnect() {
     proxySetByUs = false;
   }
   await core.stop();
+  activeObservations.clear();
   connected = false;
   connectedAt = 0;
   broadcast();
@@ -655,7 +727,23 @@ function registerIpc() {
     broadcast();
   });
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
-  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId }) => {
+  handle('apps:adapters', currentAdapters);
+  handle('apps:observed', (process) => appObservations.get(String(process).toLowerCase()) || null);
+  handle('apps:network-events:clear', () => { store.data.networkEvents = []; store.save(); broadcast(); });
+  handle('apps:probe', async (kind) => {
+    if (!connected || !Object.hasOwn(CHANNELS, kind)) throw new Error('Подключите Halo, чтобы проверить выход');
+    const config = appliedConfig;
+    const listener = config?.listeners?.find(({ name }) => name === `halo-probe-${kind}`);
+    try {
+      const result = await probeExit(listener);
+      if (!connected || appliedConfig !== config) throw new Error('Конфигурация изменилась во время проверки');
+      const adapter = config.proxies.find(({ name }) => name === CHANNELS[kind])?.['interface-name'];
+      return { ...result, route: adapter || 'VPN' };
+    } catch (error) {
+      throw new Error(listener ? 'Не удалось проверить выход по этому каналу' : error.message);
+    }
+  });
+  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId, adapterId }) => {
     if (typeof process !== 'string' || !/^[^,()\\/\r\n]+\.exe$/i.test(process)) throw new Error('Некорректное имя программы');
     if (action !== null && !['vpn', 'rules', 'direct', 'block', 'wifi', 'ethernet'].includes(action)) throw new Error('Неизвестный маршрут');
     const network = trust ? (await currentUplinks()).wifi : null;
@@ -663,7 +751,9 @@ function registerIpc() {
     const rules = store.data.appRules;
     const matches = (rule) => rule.process.toLowerCase() === process.toLowerCase();
     const previous = rules.find(matches);
-    const next = { process, name, icon, path: exePath, action };
+    if (adapterId != null && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(adapterId)) throw new Error('Некорректный идентификатор адаптера');
+    const next = { process, name, icon, path: exePath, action, routeUpdatedAt: Date.now() };
+    next.adapterId = adapterId === undefined && previous?.action === action ? previous.adapterId : adapterId || undefined;
     if (trust) next.trustedWifi = { id: network.id, name: network.name };
     else if (trust === undefined && previous?.trustedWifi) next.trustedWifi = previous.trustedWifi;
     store.data.appRules = action === null ? rules.filter((rule) => !matches(rule))
@@ -674,6 +764,7 @@ function registerIpc() {
     } finally {
       broadcast();
     }
+    return true;
   });
   handle('sites:set', async (sites) => {
     store.data.userSites = sites;
@@ -751,7 +842,7 @@ function registerIpc() {
       broadcast();
     }
   });
-  handle('connections:get', async () => (core.running ? core.api('GET', '/connections') : { connections: [] }));
+  handle('connections:get', readConnections);
   handle('connections:close', async (id) => core.api('DELETE', id ? `/connections/${id}` : '/connections'));
   handle('check:services', checkServices);
   handle('check:speed', speedTest);
@@ -835,7 +926,7 @@ app.whenReady().then(() => {
   setInterval(() => guardProxy().catch(() => {}), 4000);
   let checkingWifi = false;
   setInterval(async () => {
-    if (!connected || checkingWifi || (!pendingAppConnections.size && !store.data.appRules.some(hasNetworkRule))) return;
+    if (!connected || checkingWifi) return;
     checkingWifi = true;
     try {
       await refreshAppNetwork();
@@ -845,6 +936,13 @@ app.whenReady().then(() => {
       checkingWifi = false;
     }
   }, 3000);
+  let observing = false;
+  setInterval(async () => {
+    if (!connected || observing) return;
+    observing = true;
+    try { await readConnections(); } catch { /* ядро может переподключаться */ }
+    finally { observing = false; }
+  }, 1000);
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');

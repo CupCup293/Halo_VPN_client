@@ -9,6 +9,7 @@ const EMPTY = {
   settings: DEFAULT_SETTINGS,
   appRules: [], // { process, name, action: vpn|rules|direct|block }
   userSites: [], // { domain, action: vpn|direct }
+  networkEvents: [],
 };
 
 class Store {

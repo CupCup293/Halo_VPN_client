@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { buildRules, buildConfig, VPN } = require('../electron/config.cjs');
+const { connectionProcess, observedRoute } = require('../electron/network-diagnostics.cjs');
 
 const base = { mode: 'blocked', categories: { rkn: true, youtube: true, meta: false, twitter: false, ai: false, discord: false, telegram: false } };
 
@@ -47,6 +48,18 @@ test('Kill Switch блокирует приложение в другой сет
   assert.equal(buildRules({ appRules, uplinks: { wifi: { id: 'other', name: 'Home' } } })[0], 'PROCESS-NAME,firefox.exe,REJECT');
   assert.ok(buildRules({ appRules, uplinks: { wifi: { id: 'home' } } }).includes('PROCESS-NAME,firefox.exe,VPN'));
   assert.equal(buildRules({ appRules: [{ process: 'firefox.exe', action: 'ethernet' }] })[0], 'PROCESS-NAME,firefox.exe,REJECT');
+});
+
+test('выбранный адаптер сохраняет маршрут при переименовании и блокирует его при отключении', () => {
+  const appRules = [{ process: 'firefox.exe', action: 'wifi', adapterId: 'chosen' }];
+  const args = { appRules, uplinks: { wifi: { adapterId: 'other', interfaceName: 'Wi-Fi' } } };
+  const adapter = { adapterId: 'chosen', interfaceName: 'Казахстан', kind: 'wifi', ready: true };
+  assert.equal(buildRules(args)[0], 'PROCESS-NAME,firefox.exe,REJECT');
+  const cfg = buildConfig({ ...args, adapters: [adapter], controller: { port: 1, secret: 'test' } });
+  const connection = { id: 'one', metadata: { processPath: 'C:\\Programs\\Firefox.EXE' }, chains: ['HALO-ADAPTER-chosen'], rule: 'ProcessName' };
+  assert.equal(connectionProcess(connection), 'firefox.exe');
+  assert.equal(observedRoute(connection, cfg, 42).adapter, 'Казахстан');
+  assert.equal(observedRoute({ chains: ['DIRECT'] }, cfg).kind, 'direct');
 });
 
 test('«Остальные приложения: напрямую» — списки только для выбранных', () => {

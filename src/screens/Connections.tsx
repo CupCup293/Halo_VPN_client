@@ -3,14 +3,28 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useState } from 'react';
 import type { Connection } from '../api';
 import { Card, Icon, Sparkline } from '../components/ui';
+import { RouteDetails, routeLabel } from '../components/RouteDetails';
 import { useHalo } from '../store';
 import { cleanName, formatBytes } from '../util';
 
 export function Connections() {
-  const { state, run, history } = useHalo();
+  const { state, run, history, go, toast } = useHalo();
   const [list, setList] = useState<Connection[]>([]);
   const [totals, setTotals] = useState({ up: 0, down: 0 });
   const [q, setQ] = useState('');
+  const [expanded, setExpanded] = useState<string | null>(null);
+
+  async function configure(c: Connection) {
+    if (!c.process) {
+      toast('Halo не определил процесс. Выберите .exe во вкладке «Приложения».');
+      go('apps');
+      return;
+    }
+    const existing = state?.appRules.find((rule) => rule.process.toLowerCase() === c.process);
+    if (!existing && !(await run('apps:rule', { process: c.process, name: c.metadata.process || c.process, path: c.metadata.processPath, action: 'rules' }))) return;
+    sessionStorage.setItem('halo:edit-rule', existing?.process || c.process);
+    go('apps');
+  }
 
   useEffect(() => {
     if (!state?.connected) return setList([]);
@@ -80,10 +94,21 @@ export function Connections() {
                   const blocked = chain === 'REJECT';
                   return (
                     <motion.tr key={c.id} initial={{ opacity: 0, backgroundColor: 'rgba(123,147,255,0.12)' }} animate={{ opacity: 1, backgroundColor: 'rgba(0,0,0,0)' }} exit={{ opacity: 0 }} transition={{ duration: 0.6 }}>
-                      <td className="ellipsis">{c.metadata.process || '—'}</td>
+                      <td>
+                        <button className="btn sm" title={c.metadata.processPath || 'Настроить приложение'} onClick={() => configure(c)}>
+                          {c.process || c.metadata.process || 'Выбрать .exe'}
+                        </button>
+                      </td>
                       <td className="ellipsis">{c.metadata.host || c.metadata.destinationIP}</td>
                       <td className="muted ellipsis">{c.rulePayload ? `${c.rule} ${c.rulePayload}` : c.rule}</td>
-                      <td className={blocked ? 'orange' : chain === 'DIRECT' ? '' : 'accent'}>{blocked ? 'Заблокировано' : chain === 'DIRECT' ? 'Напрямую' : cleanName(chain)}</td>
+                      <td className={blocked ? 'orange' : chain === 'DIRECT' ? '' : 'accent'}>
+                        {c.observation ? (
+                          <div className="col">
+                            <button className="btn sm" aria-expanded={expanded === c.id} title="Почему этот маршрут?" onClick={() => setExpanded(expanded === c.id ? null : c.id)}>{routeLabel(c.observation)}</button>
+                            {expanded === c.id && <RouteDetails route={c.observation} />}
+                          </div>
+                        ) : blocked ? 'Заблокировано' : chain === 'DIRECT' ? 'Напрямую' : cleanName(chain)}
+                      </td>
                       <td className="mono" style={{ textAlign: 'right' }}>
                         {formatBytes(c.download)}
                       </td>

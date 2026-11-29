@@ -1,0 +1,91 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Prepare Windows packaging tools
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA 'electron-builder/Cache/winCodeSign'
+          $archive = Join-Path $env:RUNNER_TEMP 'winCodeSign.7z'
+          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z' -OutFile $archive
+          & node_modules/7zip-bin/win/x64/7za.exe x -y '-x!darwin' $archive "-o$cache/winCodeSign-2.6.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: npm run dist -- --x64 --publish never
+      - name: Check installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "Halo-Setup-$version.exe"
+          $setup = Get-Item "release/$name" -ErrorAction Stop
+          if ($setup.Length -lt 1MB -or $setup.VersionInfo.ProductVersion -ne $version) { throw 'Invalid installer' }
+          $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            release/Halo-Setup-*.exe
+            release/Halo-Setup-*.exe.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+      - name: Publish installer and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          installer="Halo-Setup-$VERSION.exe"
+          sha256sum --check "$installer.sha256"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false ]; then
+              echo "Release $tag is already public"
+              exit 0
+            fi
+            gh release upload "$tag" "$installer" "$installer.sha256" --clobber
+          else
+            git log -1 --format=%b > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$tag" "$installer" "$installer.sha256" \
+              --target "$GITHUB_SHA" --draft --title "Halo VPN $tag for Windows" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release edit "$tag" --draft=false

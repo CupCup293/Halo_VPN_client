@@ -9,6 +9,31 @@ export interface WifiNetwork {
   interfaceName: string;
 }
 
+export interface NetworkAdapter {
+  adapterId: string;
+  kind: 'wifi' | 'ethernet';
+  interfaceName: string;
+  up: boolean;
+  ready: boolean;
+}
+
+export interface RouteObservation {
+  kind: 'adapter' | 'vpn' | 'direct' | 'block' | 'unknown';
+  outbound?: string;
+  adapter?: string;
+  rule?: string;
+  rulePayload?: string;
+  start?: string;
+  observedAt: number;
+}
+
+export interface NetworkEvent {
+  at: number;
+  process: string;
+  network?: string;
+  message: string;
+}
+
 export interface Settings {
   mode: Mode;
   tun: boolean;
@@ -54,6 +79,8 @@ export interface AppRule {
   icon?: string;
   path?: string;
   trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
+  adapterId?: string;
+  routeUpdatedAt?: number;
 }
 
 export interface UserSite {
@@ -86,6 +113,8 @@ export interface State {
   service: ServiceInfo;
   conflicts: Conflict[];
   uplinks?: Partial<Record<'wifi' | 'ethernet', WifiNetwork>>;
+  adapters?: NetworkAdapter[];
+  networkEvents?: NetworkEvent[];
 }
 
 /** Служба Halo Service: запускает ядро с правами SYSTEM, чтобы TUN работал без администратора. */
@@ -103,7 +132,9 @@ export interface Traffic {
 
 export interface Connection {
   id: string;
-  metadata: { host: string; destinationIP: string; destinationPort: string; process?: string; network: string };
+  metadata: { host: string; destinationIP: string; destinationPort: string; process?: string; processPath?: string; network: string };
+  process?: string;
+  observation?: RouteObservation;
   upload: number;
   download: number;
   start: string;

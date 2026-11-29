@@ -153,35 +153,37 @@ async function physicalInterface() {
   }
 }
 
-async function currentUplinks() {
-  if (process.platform !== 'win32') return {};
+async function currentAdapters() {
+  if (process.platform !== 'win32') return [];
   const script = [
     '$ErrorActionPreference = "Stop"',
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     '$profiles = @(Get-NetConnectionProfile)',
     '$routes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Where-Object NextHop -ne "0.0.0.0" | Sort-Object { $_.RouteMetric + $_.InterfaceMetric })',
-    '$adapters = @(Get-NetAdapter -Physical | Where-Object Status -eq "Up")',
-    '$result = @{}',
-    'foreach ($route in $routes) {',
-    '  $adapter = $adapters | Where-Object ifIndex -eq $route.InterfaceIndex | Select-Object -First 1',
-    '  if (!$adapter) { continue }',
+    '$result = @(foreach ($adapter in Get-NetAdapter -Physical) {',
     '  $medium = [int]$adapter.NdisPhysicalMedium',
     '  $kind = if ($medium -in 1,9) { "wifi" } elseif ($medium -eq 14) { "ethernet" } else { continue }',
-    '  if ($result.ContainsKey($kind)) { continue }',
-    '  $profile = $profiles | Where-Object InterfaceIndex -eq $route.InterfaceIndex | Select-Object -First 1',
-    '  $id = [guid]::Empty',
-    '  if ($profile -and [guid]::TryParse($profile.InstanceID, [ref]$id) -and $id -ne [guid]::Empty) {',
-    '    $result[$kind] = @{ id = $id.ToString(); name = $profile.Name; interfaceName = $adapter.Name }',
-    '  }',
-    '}',
-    '$result | ConvertTo-Json -Compress',
+    '  $route = $routes | Where-Object InterfaceIndex -eq $adapter.ifIndex | Select-Object -First 1',
+    '  $profile = $profiles | Where-Object InterfaceIndex -eq $adapter.ifIndex | Select-Object -First 1',
+    '  @{ kind = $kind; adapterId = ([guid]$adapter.InterfaceGuid).ToString(); id = $profile.InstanceID; name = $profile.Name; interfaceName = $adapter.Name; up = ($adapter.Status -eq "Up"); ready = ($adapter.Status -eq "Up" -and $null -ne $route); metric = if ($route) { $route.RouteMetric + $route.InterfaceMetric } else { 2147483647 } }',
+    '})',
+    'ConvertTo-Json -InputObject $result -Compress',
   ].join('\n');
   try {
     const output = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 5000);
-    return JSON.parse(output);
+    return JSON.parse(output).map((adapter) => ({ ...adapter, id: adapter.id?.replace(/[{}]/g, '').toLowerCase() || null }));
   } catch {
-    return {};
+    return [];
   }
 }
 
-module.exports = { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks };
+function bestUplinks(adapters) {
+  const ready = adapters.filter((adapter) => adapter.ready).sort((a, b) => a.metric - b.metric);
+  return Object.fromEntries(['wifi', 'ethernet'].map((kind) => [kind, ready.find((adapter) => adapter.kind === kind)]));
+}
+
+async function currentUplinks() {
+  return bestUplinks(await currentAdapters());
+}
+
+module.exports = { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };

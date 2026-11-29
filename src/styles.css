@@ -208,6 +208,7 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .app-row:last-child { border-bottom: 0; }
 .app-list > div + div { border-top: 1px solid var(--line-soft); }
 .app-network-settings { margin: 0 12px 10px; }
+.app-network-events { max-height: 12rem; }
 .app-icon { width: 28px; height: 28px; border-radius: 7px; flex: none; }
 .app-icon.letter { display: grid; place-items: center; background: var(--accent-2); color: #15161b; font-weight: 800; font-size: 13px; }
 .app-name { width: 200px; font-size: 15px; }

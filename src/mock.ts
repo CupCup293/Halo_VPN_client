@@ -93,7 +93,15 @@ export function installMock() {
           set({ service: { installed: false, running: false, outdated: false } });
           return undefined as T;
         case 'apps:wifi':
+        case 'apps:observed':
           return null as T;
+        case 'apps:adapters':
+          return [] as T;
+        case 'apps:network-events:clear':
+          set({ networkEvents: [] });
+          return undefined as T;
+        case 'apps:probe':
+          throw new Error('Для проверки выхода запустите Halo VPN для Windows');
         case 'apps:rule': {
           const { action, trust, ...rule } = args[0] as Omit<State['appRules'][number], 'action'> & {
             action: State['appRules'][number]['action'] | null;
@@ -102,7 +110,7 @@ export function installMock() {
           const others = state.appRules.filter((app) => app.process.toLowerCase() !== rule.process.toLowerCase());
           if (trust === false) delete rule.trustedWifi;
           set({ appRules: action === null ? others : [...others, { ...rule, action }] });
-          return undefined as T;
+          return true as T;
         }
         case 'sites:set':
           set({ userSites: args[0] as State['userSites'] });
@@ -135,6 +143,7 @@ export function installMock() {
               ['steam.exe', 'cdn.steamstatic.com', 'ProcessName', 'steam.exe', 'DIRECT', 22.4e6],
             ].map(([process, host, rule, rulePayload, chain, dl], i) => ({
               id: String(i),
+              process: String(process).toLowerCase(),
               metadata: { host, destinationIP: '', destinationPort: '443', process, network: 'tcp' },
               upload: 0,
               download: dl,
