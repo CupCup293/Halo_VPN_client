@@ -29,6 +29,26 @@ test('правила приложений идут раньше списков',
   assert.ok(!rules.some((r) => r.includes('chrome.exe')));
 });
 
+test('Wi-Fi и Ethernet привязываются к разным адаптерам и не входят в группу VPN', () => {
+  const cfg = buildConfig({
+    proxies: [],
+    controller: { port: 9097, secret: 'x' },
+    appRules: [{ process: 'firefox.exe', action: 'wifi' }, { process: 'steam.exe', action: 'ethernet' }],
+    uplinks: { wifi: { id: 'home', interfaceName: 'Беспроводная сеть' }, ethernet: { id: 'wired', interfaceName: 'Ethernet' } },
+  });
+  assert.deepEqual(cfg.proxies.map((proxy) => proxy['interface-name']), ['Беспроводная сеть', 'Ethernet']);
+  assert.deepEqual(cfg.rules.slice(0, 2), ['PROCESS-NAME,firefox.exe,HALO-DIRECT-WIFI', 'PROCESS-NAME,steam.exe,HALO-DIRECT-ETHERNET']);
+  assert.deepEqual(cfg['proxy-groups'][1].proxies, ['REJECT']);
+});
+
+test('Kill Switch блокирует приложение в другой сети и при пропаже доверенной сети', () => {
+  const appRules = [{ process: 'firefox.exe', action: 'vpn', trustedWifi: { id: 'home', name: 'Home' } }];
+  assert.equal(buildRules({ appRules })[0], 'PROCESS-NAME,firefox.exe,REJECT');
+  assert.equal(buildRules({ appRules, uplinks: { wifi: { id: 'other', name: 'Home' } } })[0], 'PROCESS-NAME,firefox.exe,REJECT');
+  assert.ok(buildRules({ appRules, uplinks: { wifi: { id: 'home' } } }).includes('PROCESS-NAME,firefox.exe,VPN'));
+  assert.equal(buildRules({ appRules: [{ process: 'firefox.exe', action: 'ethernet' }] })[0], 'PROCESS-NAME,firefox.exe,REJECT');
+});
+
 test('«Остальные приложения: напрямую» — списки только для выбранных', () => {
   const rules = buildRules({ settings: { ...base, otherApps: 'direct' }, appRules: [{ process: 'chrome.exe', action: 'rules' }] });
   assert.ok(rules.includes(`AND,((PROCESS-NAME,chrome.exe),(GEOSITE,ru-blocked)),${VPN}`));
