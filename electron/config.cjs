@@ -3,6 +3,7 @@ const yaml = require('js-yaml');
 
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
+const UPLINKS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET' };
 // Адрес замера пинга. gstatic через многие VPN-узлы не открывается (таймаут у всех), Cloudflare отвечает стабильно.
 const TEST_URL = 'https://cp.cloudflare.com/generate_204';
 
@@ -75,20 +76,28 @@ function andProcess(processName, matcher) {
 }
 
 function uniqueNames(proxies) {
-  const seen = new Map();
+  const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), 'DIRECT', 'REJECT']);
   return proxies.map((p) => {
-    let name = String(p.name || `${p.server}:${p.port}`).trim();
-    const n = seen.get(name) || 0;
-    seen.set(name, n + 1);
-    if (n) name = `${name} (${n + 1})`;
+    const base = String(p.name || `${p.server}:${p.port}`).trim();
+    let name = base;
+    for (let suffix = 2; used.has(name); suffix++) name = `${base} (${suffix})`;
+    used.add(name);
     return { ...p, name };
   });
 }
 
 /** Правила маршрутизации в порядке приоритета (первое совпадение выигрывает). */
-function buildRules({ settings, appRules = [], userSites = [] }) {
+function buildRules({ settings, appRules = [], userSites = [], uplinks = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const rules = [];
+
+  for (const rule of appRules) {
+    if (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id) {
+      rules.push(`PROCESS-NAME,${rule.process},REJECT`);
+    } else if (Object.hasOwn(UPLINKS, rule.action)) {
+      rules.push(`PROCESS-NAME,${rule.process},${uplinks[rule.action]?.interfaceName ? UPLINKS[rule.action] : 'REJECT'}`);
+    }
+  }
 
   // 1. Локальные сети — всегда напрямую.
   rules.push('GEOIP,private,DIRECT,no-resolve', 'DOMAIN-SUFFIX,local,DIRECT');
@@ -150,11 +159,14 @@ const RU_EXIT = /\u{1F1F7}\u{1F1FA}|росси|(^|[^а-яё])рф([^а-яё]|$)|
 const isRuExit = (name) => RU_EXIT.test(name);
 
 /** Возвращает объект конфига mihomo. */
-function buildConfig({ proxies, settings, appRules = [], userSites = [], controller, bindInterface }) {
+function buildConfig({ proxies, settings, appRules = [], userSites = [], controller, bindInterface, uplinks = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const list = uniqueNames(proxies || []);
   const names = list.map((p) => p.name);
   const autoNames = names.filter((n) => !isRuExit(n));
+  const directUplinks = Object.entries(UPLINKS)
+    .filter(([kind]) => uplinks[kind]?.interfaceName && appRules.some((rule) => rule.action === kind))
+    .map(([kind, name]) => ({ name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': uplinks[kind].interfaceName }));
 
   const blockedSites = ['ru-blocked'];
   for (const [id, cat] of Object.entries(CATEGORIES)) {
@@ -197,13 +209,13 @@ function buildConfig({ proxies, settings, appRules = [], userSites = [], control
       // Заблокированные домены резолвим через DoH внутри туннеля — провайдер не подменит ответ.
       'nameserver-policy': { [`geosite:${blockedSites.join(',')}`]: [`${s.doh}#${VPN}`] },
     },
-    proxies: list,
+    proxies: [...list, ...directUplinks],
     'proxy-groups': [
       { name: VPN, type: 'select', proxies: [AUTO, ...names] },
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
-      { name: AUTO, type: 'url-test', proxies: autoNames.length ? autoNames : names.length ? names : ['DIRECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
+      { name: AUTO, type: 'url-test', proxies: autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
     ],
-    rules: buildRules({ settings: s, appRules, userSites }),
+    rules: buildRules({ settings: s, appRules, userSites, uplinks }),
   };
 
   // Рядом работает чужой TUN: выпускаем трафик прямо через сетевую карту, иначе «напрямую» уйдёт в чужой VPN.

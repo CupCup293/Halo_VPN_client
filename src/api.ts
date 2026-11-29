@@ -1,7 +1,13 @@
 // Типы состояния и обёртка над window.halo (preload).
 
 export type Mode = 'blocked' | 'except-ru' | 'global' | 'direct';
-export type AppAction = 'vpn' | 'rules' | 'direct' | 'block';
+export type AppAction = 'vpn' | 'rules' | 'direct' | 'block' | 'wifi' | 'ethernet';
+
+export interface WifiNetwork {
+  id: string;
+  name: string;
+  interfaceName: string;
+}
 
 export interface Settings {
   mode: Mode;
@@ -47,6 +53,7 @@ export interface AppRule {
   action: AppAction;
   icon?: string;
   path?: string;
+  trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
 }
 
 export interface UserSite {
@@ -78,6 +85,7 @@ export interface State {
   coreVersion: string;
   service: ServiceInfo;
   conflicts: Conflict[];
+  uplinks?: Partial<Record<'wifi' | 'ethernet', WifiNetwork>>;
 }
 
 /** Служба Halo Service: запускает ядро с правами SYSTEM, чтобы TUN работал без администратора. */

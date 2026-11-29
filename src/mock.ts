@@ -92,9 +92,18 @@ export function installMock() {
         case 'service:uninstall':
           set({ service: { installed: false, running: false, outdated: false } });
           return undefined as T;
-        case 'apps:set':
-          set({ appRules: args[0] as State['appRules'] });
+        case 'apps:wifi':
+          return null as T;
+        case 'apps:rule': {
+          const { action, trust, ...rule } = args[0] as Omit<State['appRules'][number], 'action'> & {
+            action: State['appRules'][number]['action'] | null;
+            trust?: boolean;
+          };
+          const others = state.appRules.filter((app) => app.process.toLowerCase() !== rule.process.toLowerCase());
+          if (trust === false) delete rule.trustedWifi;
+          set({ appRules: action === null ? others : [...others, { ...rule, action }] });
           return undefined as T;
+        }
         case 'sites:set':
           set({ userSites: args[0] as State['userSites'] });
           return undefined as T;

@@ -4,9 +4,9 @@ const { execFile } = require('node:child_process');
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const BYPASS = 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>';
 
-function run(cmd, args) {
+function run(cmd, args, timeout) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
+    execFile(cmd, args, { windowsHide: true, timeout }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
   });
 }
 
@@ -153,4 +153,35 @@ async function physicalInterface() {
   }
 }
 
-module.exports = { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface };
+async function currentUplinks() {
+  if (process.platform !== 'win32') return {};
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$profiles = @(Get-NetConnectionProfile)',
+    '$routes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Where-Object NextHop -ne "0.0.0.0" | Sort-Object { $_.RouteMetric + $_.InterfaceMetric })',
+    '$adapters = @(Get-NetAdapter -Physical | Where-Object Status -eq "Up")',
+    '$result = @{}',
+    'foreach ($route in $routes) {',
+    '  $adapter = $adapters | Where-Object ifIndex -eq $route.InterfaceIndex | Select-Object -First 1',
+    '  if (!$adapter) { continue }',
+    '  $medium = [int]$adapter.NdisPhysicalMedium',
+    '  $kind = if ($medium -in 1,9) { "wifi" } elseif ($medium -eq 14) { "ethernet" } else { continue }',
+    '  if ($result.ContainsKey($kind)) { continue }',
+    '  $profile = $profiles | Where-Object InterfaceIndex -eq $route.InterfaceIndex | Select-Object -First 1',
+    '  $id = [guid]::Empty',
+    '  if ($profile -and [guid]::TryParse($profile.InstanceID, [ref]$id) -and $id -ne [guid]::Empty) {',
+    '    $result[$kind] = @{ id = $id.ToString(); name = $profile.Name; interfaceName = $adapter.Name }',
+    '  }',
+    '}',
+    '$result | ConvertTo-Json -Compress',
+  ].join('\n');
+  try {
+    const output = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 5000);
+    return JSON.parse(output);
+  } catch {
+    return {};
+  }
+}
+
+module.exports = { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks };
