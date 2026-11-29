@@ -29,7 +29,13 @@ class Store {
 
   save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(this.data, null, 2), 'utf8');
+    const temporary = this.file + '.tmp';
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(this.data, null, 2), { encoding: 'utf8', flush: true });
+      fs.renameSync(temporary, this.file);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   }
 
   get activeProfile() {

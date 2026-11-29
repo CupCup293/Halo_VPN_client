@@ -1,7 +1,7 @@
 // Приложения: раздельное туннелирование по процессам.
 import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useState } from 'react';
-import type { AppAction, AppRule } from '../api';
+import type { AppAction, AppRule, WifiNetwork } from '../api';
 import { Icon, Segmented, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 
@@ -14,6 +14,8 @@ interface RunningApp {
 
 const ACTIONS: { value: AppAction; label: string }[] = [
   { value: 'vpn', label: 'VPN' },
+  { value: 'wifi', label: 'Wi-Fi' },
+  { value: 'ethernet', label: 'Ethernet' },
   { value: 'rules', label: 'Правила' },
   { value: 'direct', label: 'Напрямую' },
 ];
@@ -24,28 +26,35 @@ export function Apps() {
   const [running, setRunning] = useState<RunningApp[] | null>(null);
   const [installed, setInstalled] = useState<RunningApp[] | null>(null);
   const [q, setQ] = useState('');
+  const [settingsProcess, setSettingsProcess] = useState<string | null>(null);
+  const [wifi, setWifi] = useState<WifiNetwork | null | undefined>();
 
   useEffect(() => {
     if (tab === 'running' && !running) run<RunningApp[]>('apps:running').then((r) => setRunning(r || []));
     if (tab === 'installed' && !installed) run<RunningApp[]>('apps:installed').then((r) => setInstalled(r || []));
   }, [tab, running, installed, run]);
 
+  useEffect(() => {
+    if (!settingsProcess) return;
+    let cancelled = false;
+    run<WifiNetwork | null>('apps:wifi').then((network) => {
+      if (!cancelled) setWifi(network ?? null);
+    });
+    return () => { cancelled = true; };
+  }, [settingsProcess, run]);
+
   if (!state) return null;
   const rules = state.appRules;
   const s = state.settings;
   const ruleOf = (process: string) => rules.find((r) => r.process.toLowerCase() === process.toLowerCase());
 
-  function save(next: AppRule[]) {
-    run('apps:set', next);
-  }
-
   function setAction(app: { process: string; name: string; icon?: string; path?: string }, action: AppAction) {
-    const rest = rules.filter((r) => r.process.toLowerCase() !== app.process.toLowerCase());
-    save([...rest, { process: app.process, name: app.name, icon: app.icon, path: app.path, action }]);
+    return run('apps:rule', { ...app, action });
   }
 
-  function remove(process: string) {
-    save(rules.filter((r) => r.process !== process));
+  function toggleRuleSettings(process: string) {
+    setWifi(undefined);
+    setSettingsProcess(settingsProcess === process ? null : process);
   }
 
   async function pickExe() {
@@ -54,7 +63,7 @@ export function Apps() {
   }
 
   const external = tab === 'running' ? running : installed;
-  const source =
+  const source: AppRule[] =
     tab === 'saved'
       ? rules.map((r) => ({ ...r }))
       : (external || []).map((a) => ({ ...a, action: ruleOf(a.process)?.action || ('rules' as AppAction) }));
@@ -85,7 +94,7 @@ export function Apps() {
             { value: 'installed', label: `Установленные${installed ? ` · ${installed.length}` : ''}` },
             { value: 'running', label: `Запущенные${running ? ` · ${running.length}` : ''}` },
           ]}
-          onChange={setTab}
+          onChange={(next) => { setTab(next); setSettingsProcess(null); }}
         />
         <label className="search grow">
           <Icon name="search" size={16} />
@@ -109,18 +118,41 @@ export function Apps() {
         ) : list.length === 0 ? (
           <div className="empty">{tab === 'saved' ? 'Правил пока нет — выберите программу во вкладке «Установленные» или «Запущенные» либо укажите .exe' : 'Ничего не найдено'}</div>
         ) : (
-          <motion.div variants={listVariants} initial="hidden" animate="show" key={tab}>
+          <motion.div className="app-list" variants={listVariants} initial="hidden" animate="show" key={tab}>
             <AnimatePresence initial={false}>
               {list.map((a) => (
-                <motion.div key={a.process} className="app-row" variants={itemVariants} exit={{ opacity: 0, x: -20, transition: { duration: 0.2 } }} layout>
+                <motion.div key={a.process} variants={itemVariants} exit={{ opacity: 0, x: -20, transition: { duration: 0.2 } }} layout>
+                  <div className="app-row">
                   {a.icon ? <img src={a.icon} className="app-icon" alt="" /> : <span className="app-icon letter">{a.name[0]?.toUpperCase()}</span>}
                   <b className="app-name ellipsis">{a.name}</b>
                   <span className="mono muted grow ellipsis">{a.process}</span>
-                  <Segmented size="sm" accent={a.action === 'vpn'} value={a.action === 'block' ? 'direct' : a.action} options={ACTIONS} onChange={(v) => setAction(a, v)} />
+                  {state.connected && (a.trustedWifi && state.uplinks?.wifi?.id !== a.trustedWifi.id
+                    || (a.action === 'wifi' || a.action === 'ethernet') && !state.uplinks?.[a.action]) && <span className="muted">Заблокировано</span>}
+                  <Segmented size="sm" accent={a.action === 'vpn'} value={a.action} options={a.action === 'block' ? [...ACTIONS, { value: 'block', label: 'Блок' }] : ACTIONS} onChange={(v) => setAction(a, v)} />
                   {tab === 'saved' && (
-                    <button className="icon-btn" onClick={() => remove(a.process)} title="Убрать правило">
-                      <Icon name="trash" size={15} />
-                    </button>
+                    <>
+                      <button className="icon-btn" onClick={() => toggleRuleSettings(a.process)} aria-expanded={settingsProcess === a.process} aria-label={`Настройки ${a.name}`} title="Настройки правила">
+                        <Icon name="settings" size={15} />
+                      </button>
+                      <button className="icon-btn" onClick={() => run('apps:rule', { process: a.process, action: null })} title="Убрать правило" aria-label={`Убрать правило ${a.name}`}>
+                        <Icon name="trash" size={15} />
+                      </button>
+                    </>
+                  )}
+                  </div>
+                  {tab === 'saved' && settingsProcess === a.process && (
+                    <div className="note app-network-settings">
+                      <div className="grow col">
+                        <b>Kill Switch для {a.name}</b>
+                        <span>Блокирует трафик приложения в Halo при смене доверенной сети.</span>
+                        <span className="muted">{a.trustedWifi ? `Доверенная сеть — ${a.trustedWifi.name}` : wifi ? `Текущая сеть — ${wifi.name}` : wifi === undefined ? 'Определяю сеть Wi-Fi…' : 'Windows не обнаружила подключение к Wi-Fi'}</span>
+                      </div>
+                      {a.trustedWifi ? (
+                        <button className="btn" onClick={() => run('apps:rule', { ...a, trust: false })}>Выключить</button>
+                      ) : (
+                        <button className="btn btn-accent" disabled={!wifi} onClick={() => run('apps:rule', { ...a, trust: true, expectedWifiId: wifi?.id })}>Доверять этой сети</button>
+                      )}
+                    </div>
                   )}
                 </motion.div>
               ))}
@@ -137,7 +169,7 @@ export function Apps() {
             Включить TUN
           </button>
         )}
-        {s.tun && <span className="muted">Применяется сразу, без переподключения</span>}
+        {s.tun && <span className="muted">Kill Switch действует, пока Halo подключён</span>}
       </motion.div>
     </div>
   );

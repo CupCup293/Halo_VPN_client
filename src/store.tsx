@@ -21,7 +21,7 @@ interface Ctx {
   closeToast: (id: number) => void;
   run: <T>(channel: string, ...args: unknown[]) => Promise<T | undefined>;
   delays: Record<string, number>;
-  setDelays: (d: Record<string, number>) => void;
+  setDelays: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   currentNode: string | null;
   refreshProxies: () => void;
 }

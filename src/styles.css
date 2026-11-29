@@ -206,6 +206,8 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .list-card { padding: 4px 6px; gap: 0; }
 .app-row { display: flex; align-items: center; gap: 13px; padding: 8px 12px; border-bottom: 1px solid var(--line-soft); }
 .app-row:last-child { border-bottom: 0; }
+.app-list > div + div { border-top: 1px solid var(--line-soft); }
+.app-network-settings { margin: 0 12px 10px; }
 .app-icon { width: 28px; height: 28px; border-radius: 7px; flex: none; }
 .app-icon.letter { display: grid; place-items: center; background: var(--accent-2); color: #15161b; font-weight: 800; font-size: 13px; }
 .app-name { width: 200px; font-size: 15px; }
