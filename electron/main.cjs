@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, Notification, clipboard } = require('electron');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
@@ -10,6 +11,9 @@ const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApp
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
+const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./subscription-pool.cjs');
+const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
+const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
 const { circlePng } = require('./icon.cjs');
 
@@ -17,7 +21,15 @@ const isDev = !!process.env.VITE_DEV;
 const APP_NAME = 'Halo VPN';
 const DELAY_TIMEOUT = 5000;
 
-if (!app.requestSingleInstanceLock()) app.quit();
+const handoffPid = Number(process.argv.find((arg) => /^--halo-relaunch-from=\d+$/.test(arg))?.split('=')[1]);
+
+async function waitForHandoff(pid) {
+  if (!pid || pid === process.pid) return;
+  for (let attempt = 0; attempt < 160; attempt++) {
+    try { process.kill(pid, 0); } catch { return; }
+    await new Promise((resolve) => setTimeout(resolve, 125));
+  }
+}
 
 let win = null;
 let tray = null;
@@ -41,6 +53,14 @@ const appObservations = new Map();
 let decisions = {};
 let health = {};
 let vpnExit = null;
+let subscriptionScan = null;
+let subscriptionScores = {};
+let preferredSubscription = null;
+let trafficBaseline = new Map();
+let trafficDirty = false;
+let connectionRead = null;
+let routingQueue = Promise.resolve();
+let importPreview = null;
 let appNetworkQueue = Promise.resolve();
 const pendingAppConnections = new Set();
 const notified = new Map();
@@ -54,10 +74,11 @@ function send(channel, payload) {
 
 function publicState() {
   const d = store.data;
+  const merged = mergedSubscription(d.profiles);
   return {
-    profiles: d.profiles.map(({ proxies, ...p }) => ({
+    profiles: [...d.profiles, ...(merged ? [merged] : [])].map(({ proxies, ...p }) => ({
       ...p,
-      nodes: proxies.map((x) => ({ name: x.name, type: x.type, server: x.server, network: x.network, reality: !!x['reality-opts'] })),
+      nodes: proxies.map((x) => ({ name: x.name, type: x.type, server: x.server, network: x.network, reality: !!x['reality-opts'], sourceProfile: x.sourceProfile })),
     })),
     activeProfileId: d.activeProfileId,
     settings: d.settings,
@@ -74,6 +95,12 @@ function publicState() {
     networkEvents: d.networkEvents,
     decisions,
     channelHealth: Object.fromEntries(Object.entries(health).map(([key, { ip, country, ok, checkedAt }]) => [key, { ip, country, ok, checkedAt }])),
+    subscriptionPool: { id: MERGED, scanning: Boolean(subscriptionScan), selected: preferredSubscription, scores: Object.values(subscriptionScores) },
+    routing: {
+      active: d.activeRoutingProfile, profiles: d.routingProfiles.map(({ id, name }) => ({ id, name })),
+      groups: d.routingGroups, bindings: d.routingBindings, manual: d.routingManual,
+      temporary: d.temporaryRoutes, suggestion: automaticProfile(d, uplinks),
+    },
   };
 }
 
@@ -88,9 +115,10 @@ function currentConfig() {
   const context = routingContext();
   return buildConfig({
       proxies: profile ? profile.proxies : [],
+      preferredSubscription: profile?.id === MERGED ? preferredSubscription : null,
       settings: store.data.settings,
       appRules,
-      routingRules: appRules.map((rule) => {
+      routingRules: effectiveRules(store.data).map((rule) => {
         const decision = evaluateRule(rule, context, decisions[rule.process.toLowerCase()]);
         return { ...rule, action: decision.action, adapterId: decision.adapterId, vpnNode: decision.vpnNode,
           policyBlocked: decision.action === 'block' && Boolean(decision.reason) };
@@ -127,7 +155,7 @@ async function getVpnExit() {
 }
 
 async function refreshChannelHealth() {
-  const rules = store.data.appRules.filter((rule) => rule.fallback || rule.country);
+  const rules = effectiveRules(store.data).filter((rule) => rule.fallback || rule.country);
   if (!rules.length) return;
   const keys = [...new Set(rules.flatMap((rule) => [routeKey(rule.action, rule.adapterId), rule.fallback].filter((key) => key && key !== 'block')))];
   if (keys.includes('vpn')) {
@@ -194,7 +222,12 @@ function networkEvents(events) {
   store.save();
 }
 
-async function readConnections() {
+function readConnections() {
+  if (!connectionRead) connectionRead = sampleConnections().finally(() => { connectionRead = null; });
+  return connectionRead;
+}
+
+async function sampleConnections() {
   if (!core.running) return { connections: [] };
   const result = await core.api('GET', '/connections');
   const seen = new Map();
@@ -213,12 +246,19 @@ async function readConnections() {
     if (appObservations.size > 500) appObservations.delete(appObservations.keys().next().value);
   }
   activeObservations = seen;
+  const sample = sampleTraffic(store.data.trafficUsage, trafficBaseline, result?.connections || []);
+  trafficBaseline = sample.baseline;
+  if (sample.days !== store.data.trafficUsage) {
+    store.data.trafficUsage = sample.days;
+    trafficDirty = true;
+  }
   return result || { connections: [] };
 }
 
 function refreshAppNetwork(changedProcess) {
   return queueAppNetwork(async () => {
-    const rules = store.data.appRules.filter(hasNetworkRule);
+    const effective = effectiveRules(store.data);
+    const rules = effective.filter(hasNetworkRule);
     const previous = uplinks;
     const previousAdapters = adapters;
     const nextAdapters = await currentAdapters();
@@ -246,7 +286,7 @@ function refreshAppNetwork(changedProcess) {
     uplinks = next;
     const oldDecisions = decisions;
     const context = routingContext();
-    const nextDecisions = Object.fromEntries(store.data.appRules.map((rule) => {
+    const nextDecisions = Object.fromEntries(effective.map((rule) => {
       const process = rule.process.toLowerCase();
       const before = oldDecisions[process];
       const decision = evaluateRule(rule, context, before);
@@ -332,6 +372,7 @@ async function connect() {
   connected = true;
   connectedAt = Date.now();
   broadcast();
+  if (store.activeProfile?.id === MERGED) scanSubscriptions().catch(() => {});
 }
 
 async function disconnect() {
@@ -341,6 +382,8 @@ async function disconnect() {
   }
   await core.stop();
   activeObservations.clear();
+  trafficBaseline.clear();
+  if (trafficDirty) { store.save(); trafficDirty = false; }
   health = {};
   vpnExit = null;
   connected = false;
@@ -393,7 +436,7 @@ async function addProfile(url, name) {
   store.data.profiles.push(profile);
   if (!store.data.activeProfileId) store.data.activeProfileId = profile.id;
   store.save();
-  if (store.data.activeProfileId === profile.id) await applyConfig().catch(() => {});
+  if (store.data.activeProfileId === profile.id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
   broadcast();
   return profile.id;
 }
@@ -404,7 +447,7 @@ async function updateProfile(id) {
   const data = await subFetch(p.url);
   Object.assign(p, { proxies: data.proxies, usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
   store.save();
-  if (store.data.activeProfileId === id) await applyConfig().catch(() => {});
+  if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
   broadcast();
 }
 
@@ -785,6 +828,93 @@ function testAllDelays() {
   return delayRun;
 }
 
+function routingTransaction(change) {
+  const job = routingQueue.then(async () => {
+    const previous = store.data;
+    const next = structuredClone(previous);
+    const result = change(next);
+    const changes = previewChanges(previous, next);
+    for (const item of changes) pendingAppConnections.add(item.process.toLowerCase());
+    store.data = next;
+    try {
+      if (connected) await assignProbePorts();
+      await refreshAppNetwork();
+      store.save();
+      broadcast();
+      return result ?? true;
+    } catch (error) {
+      store.data = previous;
+      if (connected) await assignProbePorts().catch(() => {});
+      await refreshAppNetwork().catch(() => {});
+      broadcast();
+      throw error;
+    }
+  });
+  routingQueue = job.catch(() => {});
+  return job;
+}
+
+function applyRoutingProfile(id, manual) {
+  return routingTransaction((draft) => {
+    const profile = draft.routingProfiles.find((item) => item.id === id);
+    if (!profile) throw new Error('Профиль маршрутизации не найден');
+    draft.appRules = structuredClone(profile.rules);
+    draft.routingGroups = structuredClone(profile.groups);
+    draft.activeRoutingProfile = id;
+    draft.routingManual = manual;
+  });
+}
+
+async function refreshRoutingAutomation() {
+  const data = store.data;
+  const temporary = Object.entries(data.temporaryRoutes);
+  const time = Date.now();
+  const untilClose = temporary.filter(([, route]) => !route.until);
+  const processes = untilClose.length ? await runningProcesses().catch(() => null) : [];
+  const expired = temporary.filter(([process, route]) => route.until ? route.until <= time
+    : processes && !processes.some((item) => item.process.toLowerCase() === process)).map(([process]) => process);
+  if (expired.length) await routingTransaction((draft) => {
+    for (const process of expired) if (draft.temporaryRoutes[process] === data.temporaryRoutes[process]
+      || JSON.stringify(draft.temporaryRoutes[process]) === JSON.stringify(data.temporaryRoutes[process])) delete draft.temporaryRoutes[process];
+  });
+  const match = automaticProfile(store.data, uplinks);
+  if (match?.mode === 'auto' && match.profileId !== store.data.activeRoutingProfile) await applyRoutingProfile(match.profileId, false);
+}
+
+function scanSubscriptions() {
+  if (!core.running || store.data.activeProfileId !== MERGED) throw new Error('Подключите режим «Все подписки»');
+  if (subscriptionScan) return subscriptionScan;
+  const profiles = shortlist(store.data.profiles, subscriptionScores);
+  const checked = new Set(profiles.map(({ id }) => id));
+  const selected = store.activeProfile.proxies;
+  const nodes = selected.filter((proxy) => checked.has(proxy.sourceProfile));
+  const session = connectedAt;
+  const snapshot = JSON.stringify(selected.map(({ name, server, port }) => [name, server, port]));
+  subscriptionScan = (async () => {
+    let next = 0;
+    const delays = Object.create(null);
+    const worker = async () => {
+      while (core.running && connectedAt === session && store.data.activeProfileId === MERGED && next < nodes.length) {
+        const { name } = nodes[next++];
+        delays[name] = await nodeDelay(name);
+        send('delay', { name, delay: delays[name] });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(DELAY_PARALLEL, nodes.length) }, worker));
+    if (!core.running || connectedAt !== session || store.data.activeProfileId !== MERGED ||
+      snapshot !== JSON.stringify(store.activeProfile?.proxies.map(({ name, server, port }) => [name, server, port]))) return;
+    const ranked = rankSubscriptions(profiles, nodes, delays);
+    subscriptionScores = { ...subscriptionScores, ...Object.fromEntries(ranked.map((score) => [score.id, score])) };
+    const before = preferredSubscription;
+    preferredSubscription = ranked.find(({ working }) => working > 0)?.id || null;
+    if (before !== preferredSubscription) {
+      try { await applyConfig(); } catch (error) { preferredSubscription = before; throw error; }
+    }
+  })().finally(() => { subscriptionScan = null; broadcast(); });
+  broadcast();
+  return subscriptionScan;
+}
+
 // ---------- IPC ----------
 
 function handle(channel, fn) {
@@ -808,21 +938,144 @@ function registerIpc() {
   handle('profile:updateAll', async () => {
     for (const p of store.data.profiles) await updateProfile(p.id);
   });
+  handle('profile:scan', scanSubscriptions);
   handle('profile:remove', async (id) => {
     store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
-    if (store.data.activeProfileId === id) store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    if (store.data.activeProfileId === id || !store.data.profiles.length) store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    delete subscriptionScores[id];
+    if (preferredSubscription === id) preferredSubscription = null;
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
   });
   handle('profile:select', async (id) => {
+    if (id !== MERGED && !store.data.profiles.some((item) => item.id === id)) throw new Error('Подписка не найдена');
+    if (!store.data.profiles.length) throw new Error('Добавьте хотя бы одну подписку');
     store.data.activeProfileId = id;
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
+    if (connected && id === MERGED) scanSubscriptions().catch(() => {});
   });
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
+  handle('routing:preview', (id) => {
+    const data = store.data;
+    const profile = data.routingProfiles.find((item) => item.id === id);
+    if (!profile) throw new Error('Профиль маршрутизации не найден');
+    return previewChanges(data, { ...data, appRules: profile.rules, routingGroups: profile.groups });
+  });
+  handle('routing:profile', (id, name) => routingTransaction((draft) => {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 80) throw new Error('Введите имя профиля');
+    const previous = draft.routingProfiles.find((item) => item.id === id);
+    if (id && !previous) throw new Error('Профиль маршрутизации не найден');
+    if (previous) previous.name = name.trim();
+    else {
+      if (draft.routingProfiles.length >= 50) throw new Error('Можно сохранить до 50 профилей');
+      draft.routingProfiles.push({ id: crypto.randomUUID(), name: name.trim(), ...snapshot(draft) });
+    }
+  }));
+  handle('routing:apply', (id) => applyRoutingProfile(id, true));
+  handle('routing:copy', (id, name) => routingTransaction((draft) => {
+    const profile = draft.routingProfiles.find((item) => item.id === id);
+    if (!profile || typeof name !== 'string' || !name.trim() || name.trim().length > 80) throw new Error('Выберите профиль и имя копии');
+    if (draft.routingProfiles.length >= 50) throw new Error('Можно сохранить до 50 профилей');
+    draft.routingProfiles.push({ ...structuredClone(profile), name: name.trim(), id: crypto.randomUUID() });
+  }));
+  handle('routing:auto', () => routingTransaction((draft) => { draft.routingManual = false; }));
+  handle('routing:bind', ({ networkId, profileId, mode, priority }) => routingTransaction((draft) => {
+    const adapter = adapters.find((item) => item.id === networkId && item.ready);
+    if (profileId && (!adapter && networkId !== '*' || !draft.routingProfiles.some((item) => item.id === profileId))) throw new Error('Сеть или профиль недоступны');
+    draft.routingBindings = draft.routingBindings.filter((item) => item.networkId !== networkId);
+    if (profileId) draft.routingBindings.push({
+      networkId, name: adapter?.name || adapter?.interfaceName || 'Неизвестная сеть', profileId,
+      mode: mode === 'auto' ? 'auto' : 'ask', priority: Math.min(100, Math.max(0, Number(priority) || 0)),
+    });
+    draft.routingManual = false;
+  }));
+  handle('routing:group', ({ id, name, action, country, trust }) => routingTransaction((draft) => {
+    const previous = draft.routingGroups.find((item) => item.id === id);
+    if (name === null) {
+      if (draft.appRules.some((rule) => rule.groupId === id)) throw new Error('Сначала переназначьте приложения группы');
+      draft.routingGroups = draft.routingGroups.filter((item) => item.id !== id);
+      return;
+    }
+    if (typeof name !== 'string' || !name.trim() || !['wifi', 'ethernet', 'vpn', 'block', 'direct', 'rules'].includes(action)) throw new Error('Укажите имя и маршрут');
+    if (country && !/^[A-Z]{2}$/.test(country)) throw new Error('Введите двухбуквенный код страны');
+    if (trust && !uplinks.wifi?.id) throw new Error('Доверенная сеть Wi-Fi недоступна');
+    const group = { id: previous?.id || crypto.randomUUID(), name: name.trim().slice(0, 80), action, country: country || undefined,
+      trustedWifi: trust ? { id: uplinks.wifi.id, name: uplinks.wifi.name } : trust === false ? undefined : previous?.trustedWifi };
+    if (previous) Object.assign(previous, group); else draft.routingGroups.push(group);
+  }));
+  handle('routing:temporary', async ({ process, action, duration }) => {
+    if (action !== null && !ROUTES.includes(action)) throw new Error('Выберите временный маршрут');
+    if (action && ![15, 30, 60, 'process'].includes(duration)) throw new Error('Недопустимая длительность');
+    const key = String(process).toLowerCase();
+    if (action && duration === 'process' && !(await runningProcesses()).some((item) => item.process.toLowerCase() === key)) throw new Error('Приложение должно быть запущено');
+    return routingTransaction((draft) => {
+      if (!draft.appRules.some((item) => item.process.toLowerCase() === key)) throw new Error('Правило не найдено');
+      if (action) draft.temporaryRoutes[key] = { action, until: duration === 'process' ? null : Date.now() + duration * 60000 };
+      else delete draft.temporaryRoutes[key];
+    });
+  });
+  handle('routing:traffic', ({ from, to }) => {
+    const date = /^\d{4}-\d{2}-\d{2}$/;
+    const today = localDay(Date.now());
+    return trafficTotals(store.data.trafficUsage, date.test(from) ? from : today, date.test(to) ? to : today);
+  });
+  handle('routing:traffic:reset', () => { store.data.trafficUsage = {}; store.save(); trafficDirty = false; });
+  handle('routing:export', async () => {
+    const { filePath, canceled } = await dialog.showSaveDialog(win, { defaultPath: 'halo-routing.json', filters: [{ name: 'Правила Halo', extensions: ['json'] }] });
+    if (canceled) return false;
+    const data = store.data;
+    await fs.writeFile(filePath, JSON.stringify({ format: 'halo-routing', version: 1, ...snapshot(data), profiles: data.routingProfiles }, null, 2), 'utf8');
+    return true;
+  });
+  handle('routing:import:preview', async () => {
+    const { filePaths, canceled } = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Правила Halo', extensions: ['json'] }] });
+    if (canceled) return null;
+    const file = filePaths[0];
+    if ((await fs.stat(file)).size > 2 * 1024 * 1024) throw new Error('Файл маршрутизации слишком большой');
+    const data = readExport(JSON.parse(await fs.readFile(file, 'utf8')));
+    const token = crypto.randomUUID();
+    importPreview = { data, token };
+    const localAdapters = await currentAdapters();
+    return {
+      token, profiles: data.profiles.length, groups: data.groups.length, adapters: localAdapters,
+      rules: data.rules.map((rule) => ({ ...rule, pathFound: availableExe(rule.path), adapterFound: localAdapters.some((item) => item.adapterId === rule.adapterId),
+        replaces: store.data.appRules.some((item) => item.process.toLowerCase() === rule.process.toLowerCase()) })),
+    };
+  });
+  handle('routing:import:apply', async ({ token, mappings, skipped }) => {
+    if (importPreview?.token !== token) throw new Error('Откройте файл повторно');
+    const data = structuredClone(importPreview.data);
+    const devices = await currentAdapters();
+    const skip = new Set(skipped || []);
+    for (const rule of data.rules) {
+      if (skip.has(rule.process)) continue;
+      const mapping = mappings.find((item) => item.process === rule.process);
+      if (mapping?.path) {
+        if (!availableExe(mapping.path) || path.win32.basename(mapping.path).toLowerCase() !== rule.process.toLowerCase()) throw new Error('Выберите подходящий файл .exe');
+        rule.path = mapping.path;
+      } else if (!availableExe(rule.path)) delete rule.path;
+      if (mapping?.adapterId) {
+        if (!devices.some((item) => item.adapterId === mapping.adapterId && item.kind === rule.action)) throw new Error('Адаптер недоступен');
+        rule.adapterId = mapping.adapterId;
+      }
+    }
+    const result = await routingTransaction((draft) => {
+      const incoming = data.rules.filter((rule) => !skip.has(rule.process));
+      const groupMap = new Map(data.groups.map((group) => [group.id, crypto.randomUUID()]));
+      for (const group of data.groups) draft.routingGroups.push({ ...group, id: groupMap.get(group.id) });
+      const processes = new Set(incoming.map((rule) => rule.process.toLowerCase()));
+      draft.appRules = [...draft.appRules.filter((rule) => !processes.has(rule.process.toLowerCase())),
+        ...incoming.map((rule) => ({ ...rule, groupId: groupMap.get(rule.groupId) }))];
+      if (draft.routingProfiles.length + data.profiles.length > 50) throw new Error('Слишком много профилей');
+      for (const profile of data.profiles) draft.routingProfiles.push({ ...profile, id: crypto.randomUUID() });
+    });
+    importPreview = null;
+    return result;
+  });
   handle('apps:firewall:get', (process) => firewallStatus(store.data.appRules.find((rule) => rule.process === process)?.path));
   handle('apps:firewall:set', async (process, enable) => {
     const rule = store.data.appRules.find((item) => item.process === process);
@@ -850,7 +1103,7 @@ function registerIpc() {
       throw new Error(listener ? 'Не удалось проверить выход по этому каналу' : error.message);
     }
   });
-  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId, adapterId, fallback, country, returnMode }) => {
+  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId, adapterId, fallback, country, returnMode, groupId, inheritRoute }) => {
     if (typeof process !== 'string' || !/^[^,()\\/\r\n]+\.exe$/i.test(process)) throw new Error('Некорректное имя программы');
     if (action !== null && !['vpn', 'rules', 'direct', 'block', 'wifi', 'ethernet'].includes(action)) throw new Error('Неизвестный маршрут');
     const network = trust ? (await currentUplinks()).wifi : null;
@@ -863,6 +1116,8 @@ function registerIpc() {
     }
     if (adapterId != null && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(adapterId)) throw new Error('Некорректный идентификатор адаптера');
     const next = { process, name, icon, path: exePath, action, routeUpdatedAt: Date.now() };
+    next.groupId = groupId === undefined ? previous?.groupId : store.data.routingGroups.find((group) => group.id === groupId)?.id;
+    next.inheritRoute = next.groupId && (inheritRoute ?? (action === previous?.action && previous?.inheritRoute));
     next.adapterId = adapterId === undefined && previous?.action === action ? previous.adapterId : adapterId || undefined;
     if (ROUTES.includes(action)) {
       const backup = fallback === undefined ? previous?.fallback : fallback;
@@ -927,6 +1182,7 @@ function registerIpc() {
     await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
     currentNode = name;
     broadcast();
+    if (name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
   });
   handle('proxy:testAll', testAllDelays);
   handle('proxy:test', async (name) => {
@@ -970,7 +1226,11 @@ function registerIpc() {
   handle('core:logs', () => core.logs);
   handle('core:api-rules', () => core.api('GET', '/rules'));
   handle('admin:relaunch', async () => {
-    await relaunchAsAdmin(process.execPath, isDev ? [path.join(__dirname, '..')] : []);
+    if (await isAdmin()) return;
+    const args = [...(isDev ? [`"${path.join(__dirname, '..')}"`] : []), `--halo-relaunch-from=${process.pid}`];
+    if (connected) args.push('--halo-reconnect');
+    await relaunchAsAdmin(process.execPath, args);
+    if (connected || proxySetByUs) await disconnect();
     quitting = true;
     app.quit();
   });
@@ -984,6 +1244,20 @@ function registerIpc() {
       await refreshService();
     }
     if (wasConnected && !connected) await connect();
+  });
+  handle('service:enable-tun', async () => {
+    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
+    const restart = connected;
+    try {
+      const info = await service.info();
+      if (!info.running || info.outdated) {
+        if (restart && core.viaService) await disconnect();
+        await service.install();
+      }
+      if (connected) await disconnect();
+      await setSettings({ tun: true });
+      if (restart) await connect();
+    } finally { await refreshService(); }
   });
   handle('service:uninstall', async () => {
     if (connected && core.viaService) await disconnect();
@@ -1009,7 +1283,12 @@ app.on('second-instance', (_e, argv) => {
 // Имя в уведомлениях Windows берётся у ярлыка с этим AppUserModelId (appId из сборки).
 app.setAppUserModelId('app.halo.vpn');
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  await waitForHandoff(handoffPid);
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
   store = new Store(app.getPath('userData'));
   service = new ServiceClient({
     exePath: resource('service', 'halo-service.exe'),
@@ -1038,19 +1317,23 @@ app.whenReady().then(() => {
   syncLoginItem(store.data.settings.launchAtLogin);
   refreshService()
     .catch(() => {})
-    .then(autoConnect);
+    .then(() => process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
   autoUpdateProfiles().then(checkSubscriptionAlerts);
   setInterval(() => autoUpdateProfiles().then(checkSubscriptionAlerts), 3600e3);
   refreshConflicts();
   setInterval(() => refreshConflicts().catch(() => {}), 30000);
   // Другой клиент может перебить системный прокси — возвращаем его, пока подключены.
   setInterval(() => guardProxy().catch(() => {}), 4000);
+  setInterval(() => {
+    if (connected && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
+  }, 15 * 60 * 1000);
   let checkingWifi = false;
   setInterval(async () => {
     if (!connected || checkingWifi) return;
     checkingWifi = true;
     try {
       await refreshAppNetwork();
+      await refreshRoutingAutomation();
       await refreshChannelHealth();
       if (Object.keys(health).length) await refreshAppNetwork();
     } catch (error) {
@@ -1066,6 +1349,11 @@ app.whenReady().then(() => {
     try { await readConnections(); } catch { /* ядро может переподключаться */ }
     finally { observing = false; }
   }, 1000);
+  setInterval(() => {
+    if (trafficDirty) {
+      try { store.save(); trafficDirty = false; } catch { /* повторим на следующем интервале */ }
+    }
+  }, 30000);
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');

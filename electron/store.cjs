@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES } = require('./config.cjs');
+const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
 
 const EMPTY = {
   profiles: [], // { id, name, url, format, proxies, usage, updatedAt, supportUrl }
@@ -10,6 +11,17 @@ const EMPTY = {
   appRules: [], // { process, name, action: vpn|rules|direct|block }
   userSites: [], // { domain, action: vpn|direct }
   networkEvents: [],
+  routingProfiles: [],
+  routingGroups: [
+    { id: 'browsers', name: 'Браузеры', action: 'rules' },
+    { id: 'games', name: 'Игры', action: 'direct' },
+    { id: 'messengers', name: 'Мессенджеры', action: 'vpn' },
+  ],
+  routingBindings: [],
+  activeRoutingProfile: null,
+  routingManual: false,
+  temporaryRoutes: {},
+  trafficUsage: {},
 };
 
 class Store {
@@ -40,6 +52,7 @@ class Store {
   }
 
   get activeProfile() {
+    if (this.data.activeProfileId === MERGED) return mergedSubscription(this.data.profiles);
     return this.data.profiles.find((p) => p.id === this.data.activeProfileId) || null;
   }
 }

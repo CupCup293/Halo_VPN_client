@@ -175,7 +175,7 @@ const RU_EXIT = /\u{1F1F7}\u{1F1FA}|росси|(^|[^а-яё])рф([^а-яё]|$)|
 const isRuExit = (name) => RU_EXIT.test(name);
 
 /** Возвращает объект конфига mihomo. */
-function buildConfig({ proxies, settings, appRules = [], routingRules = appRules, userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
+function buildConfig({ proxies, preferredSubscription, settings, appRules = [], routingRules = appRules, userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const bindings = new Map();
   for (const [kind, name] of Object.entries(UPLINKS)) {
@@ -191,7 +191,9 @@ function buildConfig({ proxies, settings, appRules = [], routingRules = appRules
   const list = uniqueNames(proxies || [], bindings.keys());
   const names = list.map((p) => p.name);
   const verifiedNodes = [...new Set(routingRules.map((rule) => rule.vpnNode).filter((node) => names.includes(node)))];
-  const autoNames = names.filter((n) => !isRuExit(n));
+  const autoNames = list.filter((proxy) => !isRuExit(proxy.sourceName || proxy.name)).map((proxy) => proxy.name);
+  const preferredNames = list.filter((proxy) => preferredSubscription && proxy.sourceProfile === preferredSubscription).map((proxy) => proxy.name);
+  const preferredAutoNames = autoNames.filter((name) => preferredNames.includes(name));
   const directUplinks = [...bindings].map(([name, adapter]) => ({
     name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': adapter.interfaceName,
   }));
@@ -237,12 +239,12 @@ function buildConfig({ proxies, settings, appRules = [], routingRules = appRules
       // Заблокированные домены резолвим через DoH внутри туннеля — провайдер не подменит ответ.
       'nameserver-policy': { [`geosite:${blockedSites.join(',')}`]: [`${s.doh}#${VPN}`] },
     },
-    proxies: [...list, ...directUplinks],
+    proxies: [...list.map(({ sourceProfile, sourceName, ...proxy }) => proxy), ...directUplinks],
     'proxy-groups': [
       { name: VPN, type: 'select', proxies: [AUTO, ...names] },
       ...verifiedNodes.map((node) => ({ name: verifiedGroup(node), type: 'select', proxies: [node] })),
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
-      { name: AUTO, type: 'url-test', proxies: autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
+      { name: AUTO, type: 'url-test', proxies: preferredAutoNames.length ? preferredAutoNames : preferredNames.length ? preferredNames : autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
     ],
     rules: buildRules({
       settings: s,

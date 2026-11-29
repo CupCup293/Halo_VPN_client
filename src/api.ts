@@ -65,6 +65,7 @@ export interface Node {
   server: string;
   network?: string;
   reality?: boolean;
+  sourceProfile?: string;
 }
 
 export interface Profile {
@@ -90,6 +91,34 @@ export interface AppRule {
   fallback?: NetworkRoute | 'block';
   country?: string;
   returnMode?: 'automatic' | 'manual';
+  groupId?: string;
+  inheritRoute?: boolean;
+}
+
+export interface RoutingGroup {
+  id: string;
+  name: string;
+  action: AppAction;
+  country?: string;
+  trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
+}
+
+export interface RoutingBinding {
+  networkId: string;
+  name: string;
+  profileId: string;
+  mode: 'ask' | 'auto';
+  priority: number;
+}
+
+export interface RoutingState {
+  active: string | null;
+  profiles: Array<{ id: string; name: string }>;
+  groups: RoutingGroup[];
+  bindings: RoutingBinding[];
+  manual: boolean;
+  temporary: Record<string, { action: NetworkRoute; until: number | null }>;
+  suggestion?: RoutingBinding;
 }
 
 export interface UserSite {
@@ -126,6 +155,8 @@ export interface State {
   networkEvents?: NetworkEvent[];
   channelHealth?: Record<string, { ip?: string; country?: string | null; ok: boolean; checkedAt: number }>;
   decisions?: Record<string, RouteDecision>;
+  subscriptionPool?: { id: string; scanning: boolean; selected: string | null; scores: Array<{ id: string; name: string; working: number; total: number; median: number | null }> };
+  routing?: RoutingState;
 }
 
 /** Служба Halo Service: запускает ядро с правами SYSTEM, чтобы TUN работал без администратора. */

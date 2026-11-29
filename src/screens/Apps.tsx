@@ -5,6 +5,7 @@ import { halo, type AppAction, type AppRule, type NetworkAdapter, type RouteObse
 import { ExitChecks } from '../components/ExitChecks';
 import { RouteDetails } from '../components/RouteDetails';
 import { AppPolicy } from '../components/AppPolicy';
+import { AppRoutingOptions, RoutingWorkspace } from '../components/RoutingWorkspace';
 import { Icon, Segmented, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 
@@ -130,19 +131,6 @@ export function Apps() {
         </button>
       </div>
 
-      <ExitChecks connected={state.connected} />
-      <details className="card">
-        <summary>События сети · {state.networkEvents?.length || 0}</summary>
-        <div className="col scroll app-network-events">
-          <button className="btn sm" disabled={!state.networkEvents?.length} onClick={() => run('apps:network-events:clear')}>Очистить журнал</button>
-          {[...(state.networkEvents || [])].reverse().map((event, index) => (
-            <span key={`${event.at}-${index}`}>
-              {new Date(event.at).toLocaleString()} · {event.process} · {event.message}{event.network && ` · ${event.network}`}
-            </span>
-          ))}
-        </div>
-      </details>
-
       <div className="card list-card grow-card scroll">
         {tab !== 'saved' && !external ? (
           <div className="empty">
@@ -200,6 +188,7 @@ export function Apps() {
                   {tab === 'saved' && settingsProcess === a.process && (
                     <AppPolicy key={a.routeUpdatedAt || 0} rule={a} state={state} />
                   )}
+                  {tab === 'saved' && settingsProcess === a.process && <AppRoutingOptions rule={a} state={state} />}
                   {tab === 'saved' && settingsProcess === a.process && (
                     <div className="note app-network-settings">
                       <div className="grow col">
@@ -220,6 +209,20 @@ export function Apps() {
           </motion.div>
         )}
       </div>
+
+      <ExitChecks connected={state.connected} />
+      <details className="card">
+        <summary>События сети · {state.networkEvents?.length || 0}</summary>
+        <div className="col scroll app-network-events">
+          <button className="btn sm" disabled={!state.networkEvents?.length} onClick={() => run('apps:network-events:clear')}>Очистить журнал</button>
+          {[...(state.networkEvents || [])].reverse().map((event, index) => (
+            <span key={`${event.at}-${index}`}>
+              {new Date(event.at).toLocaleString()} · {event.process} · {event.message}{event.network && ` · ${event.network}`}
+            </span>
+          ))}
+        </div>
+      </details>
+      <RoutingWorkspace state={state} />
 
       <motion.div className={`note ${s.tun ? '' : 'warn'}`} layout>
         <Icon name={s.tun ? 'check' : 'warning'} size={18} />

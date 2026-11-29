@@ -32,8 +32,8 @@ async function isAdmin() {
 }
 
 function relaunchAsAdmin(exePath, args) {
-  const argList = args.length ? `-ArgumentList '${args.map((a) => a.replace(/'/g, "''")).join("','")}'` : '';
-  return run('powershell', ['-NoProfile', '-Command', `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ${argList} -Verb RunAs`]);
+  const argList = args.length ? `-ArgumentList '${args.join(' ').replaceAll("'", "''")}'` : '';
+  return run('powershell', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ${argList} -Verb RunAs -WindowStyle Hidden -ErrorAction Stop`]);
 }
 
 /** Запущенные процессы с окнами/сетью: [{ name, path }] без дублей. */

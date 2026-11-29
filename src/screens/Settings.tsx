@@ -171,6 +171,12 @@ function ServiceRow() {
   return (
     <Row title="Служба Halo" hint={hint}>
       <div style={{ display: 'flex', gap: 8 }}>
+        <button className="btn sm" disabled={busy} onClick={() => act('admin:relaunch', 'Запрошен запуск Halo от администратора')}>
+          Запустить от администратора
+        </button>
+        <button className="btn btn-accent sm" disabled={busy || (state.settings.tun && sv.running && !sv.outdated)} onClick={() => act('service:enable-tun', 'Служба Halo и TUN включены')}>
+          Включить службу и TUN
+        </button>
         {sv.installed && (
           <button className="btn sm" disabled={busy} onClick={() => act('service:uninstall', 'Служба Halo удалена')}>
             Удалить

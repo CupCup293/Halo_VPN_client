@@ -7,6 +7,7 @@ function routeKey(action, adapterId) {
 }
 
 function evaluateRule(rule, context, previous, now = Date.now()) {
+  if (rule.policyBlocked) return { action: 'block', reason: 'Ограничения профиля и приложения несовместимы' };
   if (rule.trustedWifi && rule.trustedWifi.id !== context.trustedWifiId) {
     return { action: 'block', reason: 'Доверенная сеть недоступна' };
   }

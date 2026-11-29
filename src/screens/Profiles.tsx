@@ -20,6 +20,10 @@ export function Profiles() {
 
   if (!state) return null;
   const s = state.settings;
+  const pool = state.subscriptionPool;
+  const profiles = state.profiles.filter((profile) => profile.id !== pool?.id);
+  const merged = state.profiles.find((profile) => profile.id === pool?.id);
+  const winner = pool?.scores.find((score) => score.id === pool.selected);
 
   // В поле можно вставить сразу несколько ссылок — через пробел или с новой строки.
   async function importUrl(raw = url) {
@@ -73,9 +77,33 @@ export function Profiles() {
         )}
       </header>
 
+      {merged && pool && (
+        <Card>
+          <div className="row-between">
+            <div className="grow col">
+              <b>Все подписки</b>
+              <span>{profiles.length} подписок · {merged.nodes.length} серверов</span>
+              <span className="muted">{winner ? `Авто выбрало «${winner.name}» · работают ${winner.working} из ${winner.total}` : 'Авто проверяет до трёх подписок и выбирает ту, где ответило больше серверов.'}</span>
+            </div>
+            <button className="btn sm" disabled={state.activeProfileId === pool.id} onClick={() => run('profile:select', pool.id)}>
+              {state.activeProfileId === pool.id ? 'Выбрано' : 'Использовать все'}
+            </button>
+            <button className="btn btn-accent sm" disabled={!state.connected || state.activeProfileId !== pool.id || pool.scanning} onClick={() => run('profile:scan')}>
+              {pool.scanning ? 'Проверка…' : 'Сравнить сейчас'}
+            </button>
+          </div>
+          {pool.scores.length > 0 && <details>
+            <summary>Результаты проверок</summary>
+            {pool.scores.map((score) => (
+              <div key={score.id}>{score.name} · {score.working} из {score.total}{score.median != null && ` · ${score.median} мс`}</div>
+            ))}
+          </details>}
+        </Card>
+      )}
+
       <motion.div className="profile-grid" variants={listVariants} initial="hidden" animate="show">
         <AnimatePresence>
-          {state.profiles.map((p) => (
+          {profiles.map((p) => (
             <ProfileCard
               key={p.id}
               profile={p}
