@@ -11,6 +11,7 @@ export function Servers() {
   const { state, run, delays, setDelays, currentNode, refreshProxies, toast } = useHalo();
   const [q, setQ] = useState('');
   const [testing, setTesting] = useState(false);
+  const [fastestFirst, setFastestFirst] = useState(false);
   const [region, setRegion] = useState('all');
   const [testingOne, setTestingOne] = useState<string | null>(null);
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
@@ -28,14 +29,19 @@ export function Servers() {
   const list = nodes.filter((n) => {
     if (region !== 'all' && countryCode(n.name) !== region) return false;
     const s = q.trim().toLowerCase();
-    return !s || n.name.toLowerCase().includes(s) || n.type.includes(s) || n.server.includes(s) || countryCode(n.name).toLowerCase() === s;
+    return !s || n.name.toLowerCase().includes(s) || n.type.toLowerCase().includes(s) || n.server.toLowerCase().includes(s) || countryCode(n.name).toLowerCase() === s;
   });
+
+  if (fastestFirst) {
+    const rank = (name: string) => delays[name] > 0 ? delays[name] : Infinity;
+    list.sort((a, b) => rank(a.name) - rank(b.name));
+  }
 
   async function testAll() {
     setTesting(true);
     const r = await run<Record<string, number>>('proxy:testAll');
     if (r) {
-      setDelays({ ...delays, ...Object.fromEntries(nodes.map((n) => [n.name, r[n.name] || 0])) });
+      setDelays((previous) => ({ ...previous, ...Object.fromEntries(nodes.map((n) => [n.name, r[n.name] || 0])) }));
       const alive = nodes.filter((n) => r[n.name] > 0).length;
       if (!alive) toast('Ни один сервер не ответил за 5 с — проверьте интернет или подписку');
     }
@@ -45,7 +51,7 @@ export function Servers() {
   async function testOne(name: string) {
     setTestingOne(name);
     const d = await run<number>('proxy:test', name);
-    if (d !== undefined) setDelays({ ...delays, [name]: d });
+    if (d !== undefined) setDelays((previous) => ({ ...previous, [name]: d }));
     setTestingOne(null);
   }
 
@@ -75,7 +81,7 @@ export function Servers() {
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Поиск узла, страны или протокола" />
         </label>
         <span className="spacer" />
-        <button className="btn btn-soft" onClick={testAll} disabled={testing}>
+        <button className="btn btn-soft" onClick={testAll} disabled={testing || testingOne !== null}>
           {testing ? <span className="spinner" /> : <Icon name="bolt" size={16} />} Проверить задержку
         </button>
       </header>
@@ -90,12 +96,16 @@ export function Servers() {
           </button>
         ))}
         <span className="spacer" />
-        <motion.button className={`chip ${!currentNode || currentNode === AUTO ? '' : ''}`} whileTap={{ scale: 0.96 }} onClick={() => select(AUTO)}>
+        <button className={`chip ${fastestFirst ? 'on' : ''}`} aria-pressed={fastestFirst} onClick={() => setFastestFirst(!fastestFirst)}>
+          Сначала быстрые
+        </button>
+        <motion.button className={`chip ${currentNode === AUTO ? 'on' : ''}`} whileTap={{ scale: 0.96 }} onClick={() => select(AUTO)}>
           ⚡ Авто · лучший
         </motion.button>
       </div>
 
       <motion.div className="node-grid" variants={listVariants} initial="hidden" animate="show" key={region + q}>
+        {list.length === 0 && <div className="empty">Узлы не найдены. <button className="btn btn-soft" onClick={() => { setQ(''); setRegion('all'); }}>Сбросить поиск и фильтры</button></div>}
         {list.map((n) => {
           const active = n.name === currentNode;
           const d = delays[n.name];
@@ -114,6 +124,7 @@ export function Servers() {
                 title={d === 0 ? 'Сервер не ответил за 5 секунд. Нажмите, чтобы проверить ещё раз' : 'Проверить этот узел'}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (testing || testingOne !== null) return;
                   if (state?.connected) testOne(n.name);
                   else toast('Подключитесь, чтобы проверить задержку');
                 }}

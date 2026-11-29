@@ -6,7 +6,7 @@ const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL } = require('./config.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface } = require('./system.cjs');
+const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks } = require('./system.cjs');
 const { ServiceClient } = require('./service.cjs');
 const { circlePng } = require('./icon.cjs');
 
@@ -29,6 +29,9 @@ let quitting = false;
 let conflicts = [];
 let bindInterface = null;
 let currentNode = null;
+let uplinks = {};
+let appNetworkQueue = Promise.resolve();
+const pendingAppConnections = new Set();
 const notified = new Map();
 
 const resource = (...p) => (app.isPackaged ? path.join(process.resourcesPath, ...p) : path.join(__dirname, '..', 'resources', ...p));
@@ -55,6 +58,7 @@ function publicState() {
     coreVersion: 'mihomo 1.19',
     service: serviceInfo,
     conflicts,
+    uplinks,
   };
 }
 
@@ -73,6 +77,7 @@ function currentConfigYaml() {
       userSites: store.data.userSites,
       controller: core.controller,
       bindInterface,
+      uplinks,
     }),
   );
 }
@@ -80,6 +85,52 @@ function currentConfigYaml() {
 async function applyConfig() {
   core.writeConfig(currentConfigYaml());
   if (core.running) await core.reload();
+}
+
+function queueAppNetwork(task) {
+  const result = appNetworkQueue.then(task);
+  appNetworkQueue = result.catch(() => {});
+  return result;
+}
+
+async function closeAppConnections(processes) {
+  if (!core.running || processes.size === 0) return;
+  const { connections = [] } = (await core.api('GET', '/connections')) || {};
+  await Promise.all(connections.filter(({ metadata, rule, rulePayload }) => {
+    const process = metadata?.process || metadata?.processPath || '';
+    return processes.has(path.win32.basename(process).toLowerCase())
+      || (rule === 'ProcessName' && processes.has(rulePayload?.toLowerCase()));
+  }).map(({ id }) => core.api('DELETE', `/connections/${encodeURIComponent(id)}`)));
+}
+
+function refreshAppNetwork(changedProcess) {
+  return queueAppNetwork(async () => {
+    const rules = store.data.appRules.filter(hasNetworkRule);
+    const previous = uplinks;
+    const next = rules.length ? await currentUplinks() : {};
+    const changed = (kind) => previous[kind]?.id !== next[kind]?.id || previous[kind]?.interfaceName !== next[kind]?.interfaceName;
+    for (const rule of rules) {
+      if ((rule.trustedWifi && changed('wifi')) || changed(rule.action)) {
+        pendingAppConnections.add(rule.process.toLowerCase());
+      }
+    }
+    if (changedProcess) pendingAppConnections.add(changedProcess.toLowerCase());
+    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0) return;
+    uplinks = next;
+    try {
+      await applyConfig();
+    } catch (error) {
+      uplinks = previous;
+      throw error;
+    }
+    broadcast();
+    await closeAppConnections(pendingAppConnections);
+    pendingAppConnections.clear();
+  });
+}
+
+function hasNetworkRule(rule) {
+  return rule.trustedWifi || rule.action === 'wifi' || rule.action === 'ethernet';
 }
 
 // ---------- Подключение ----------
@@ -106,6 +157,7 @@ async function connect() {
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
   if (s.tun && !(await canTun())) throw needAdminError();
+  await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
   core.writeConfig(currentConfigYaml());
   await core.start();
@@ -602,11 +654,26 @@ function registerIpc() {
     await applyConfig().catch(() => {});
     broadcast();
   });
-  handle('apps:set', async (rules) => {
-    store.data.appRules = rules;
+  handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
+  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId }) => {
+    if (typeof process !== 'string' || !/^[^,()\\/\r\n]+\.exe$/i.test(process)) throw new Error('Некорректное имя программы');
+    if (action !== null && !['vpn', 'rules', 'direct', 'block', 'wifi', 'ethernet'].includes(action)) throw new Error('Неизвестный маршрут');
+    const network = trust ? (await currentUplinks()).wifi : null;
+    if (trust && (!network || network.id !== expectedWifiId)) throw new Error('Сеть Wi-Fi изменилась. Откройте настройки правила ещё раз');
+    const rules = store.data.appRules;
+    const matches = (rule) => rule.process.toLowerCase() === process.toLowerCase();
+    const previous = rules.find(matches);
+    const next = { process, name, icon, path: exePath, action };
+    if (trust) next.trustedWifi = { id: network.id, name: network.name };
+    else if (trust === undefined && previous?.trustedWifi) next.trustedWifi = previous.trustedWifi;
+    store.data.appRules = action === null ? rules.filter((rule) => !matches(rule))
+      : previous ? rules.map((rule) => matches(rule) ? next : rule) : [...rules, next];
     store.save();
-    await applyConfig().catch(() => {});
-    broadcast();
+    try {
+      await refreshAppNetwork(process);
+    } finally {
+      broadcast();
+    }
   });
   handle('sites:set', async (sites) => {
     store.data.userSites = sites;
@@ -766,6 +833,18 @@ app.whenReady().then(() => {
   setInterval(() => refreshConflicts().catch(() => {}), 30000);
   // Другой клиент может перебить системный прокси — возвращаем его, пока подключены.
   setInterval(() => guardProxy().catch(() => {}), 4000);
+  let checkingWifi = false;
+  setInterval(async () => {
+    if (!connected || checkingWifi || (!pendingAppConnections.size && !store.data.appRules.some(hasNetworkRule))) return;
+    checkingWifi = true;
+    try {
+      await refreshAppNetwork();
+    } catch (error) {
+      send('error', { message: `Не удалось применить правила Wi-Fi: ${error.message}` });
+    } finally {
+      checkingWifi = false;
+    }
+  }, 3000);
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');
