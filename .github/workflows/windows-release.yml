@@ -14,9 +14,22 @@ concurrency:
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/heads/release/windows-v')
     runs-on: windows-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
+      - name: Select matching source branch
+        id: release
+        shell: bash
+        run: echo "ref=refs/heads/windows/${GITHUB_REF_NAME#release/windows-}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.ref }}
+      - name: Record source commit
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -62,11 +75,12 @@ jobs:
       - name: Publish installer
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
           tag="${GITHUB_REF_NAME#release/windows-}"
           installer="Halo-Setup-${tag#v}.exe"
           sha256sum --check "$installer.sha256"
           gh release create "$tag" "$installer" "$installer.sha256" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --draft \
             --title "Halo VPN $tag for Windows" --notes "Установщик Halo VPN для Windows x64. Вкладка «Приложения» поддерживает отдельные маршруты VPN, Wi-Fi и Ethernet. В настройках правила рядом с корзиной можно включить Kill Switch для доверенной сети Wi-Fi."
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
