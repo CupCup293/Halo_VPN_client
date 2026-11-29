@@ -8,6 +8,8 @@ const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, adapterF
 const { fetchSubscription } = require('./subscription.cjs');
 const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
+const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
+const { configureFirewall, firewallStatus } = require('./firewall.cjs');
 const { ServiceClient } = require('./service.cjs');
 const { circlePng } = require('./icon.cjs');
 
@@ -36,6 +38,9 @@ let appliedConfig;
 let probePorts = {};
 let activeObservations = new Map();
 const appObservations = new Map();
+let decisions = {};
+let health = {};
+let vpnExit = null;
 let appNetworkQueue = Promise.resolve();
 const pendingAppConnections = new Set();
 const notified = new Map();
@@ -67,6 +72,8 @@ function publicState() {
     uplinks,
     adapters,
     networkEvents: d.networkEvents,
+    decisions,
+    channelHealth: Object.fromEntries(Object.entries(health).map(([key, { ip, country, ok, checkedAt }]) => [key, { ip, country, ok, checkedAt }])),
   };
 }
 
@@ -77,10 +84,17 @@ function broadcast() {
 
 function currentConfig() {
   const profile = store.activeProfile;
+  const appRules = store.data.appRules;
+  const context = routingContext();
   return buildConfig({
       proxies: profile ? profile.proxies : [],
       settings: store.data.settings,
-      appRules: store.data.appRules,
+      appRules,
+      routingRules: appRules.map((rule) => {
+        const decision = evaluateRule(rule, context, decisions[rule.process.toLowerCase()]);
+        return { ...rule, action: decision.action, adapterId: decision.adapterId, vpnNode: decision.vpnNode,
+          policyBlocked: decision.action === 'block' && Boolean(decision.reason) };
+      }),
       userSites: store.data.userSites,
       controller: core.controller,
       bindInterface,
@@ -88,6 +102,65 @@ function currentConfig() {
       adapters,
       probePorts,
   });
+}
+
+function channelIdentity(key) {
+  if (key === 'vpn') return store.activeProfile?.proxies.length && vpnExit
+    ? JSON.stringify([store.activeProfile.id, store.activeProfile.updatedAt, vpnExit]) : null;
+  const [action, adapterId] = key.split(':');
+  const adapter = adapterFor({ action, adapterId }, uplinks, adapters);
+  return adapter?.ready ? JSON.stringify([adapter.adapterId, adapter.id, adapter.interfaceName]) : null;
+}
+
+function routingContext() {
+  const available = new Set(Object.keys(probePorts).filter((key) => channelIdentity(key)));
+  if (uplinks.wifi) available.add('wifi');
+  if (uplinks.ethernet) available.add('ethernet');
+  const valid = Object.fromEntries(Object.entries(health).filter(([key, data]) => data.identity === channelIdentity(key)));
+  return { available, health: valid, trustedWifiId: uplinks.wifi?.id };
+}
+
+async function getVpnExit() {
+  const { proxies } = await core.api('GET', '/proxies');
+  const name = proxies[VPN]?.now;
+  return name === AUTO ? proxies[AUTO]?.now : name;
+}
+
+async function refreshChannelHealth() {
+  const rules = store.data.appRules.filter((rule) => rule.fallback || rule.country);
+  if (!rules.length) return;
+  const keys = [...new Set(rules.flatMap((rule) => [routeKey(rule.action, rule.adapterId), rule.fallback].filter((key) => key && key !== 'block')))];
+  if (keys.includes('vpn')) {
+    try { vpnExit = (await getVpnExit()) || null; } catch { vpnExit = null; }
+  }
+  const config = appliedConfig;
+  const updates = await Promise.all(keys.map(async (key) => {
+    const identity = channelIdentity(key);
+    const listener = config?.listeners?.find(({ name }) => name === `halo-probe-${key.replace(':', '-')}`);
+    const previous = health[key];
+    if (!listener || !identity) return [key, null];
+    if (previous?.identity === identity && Date.now() - previous.checkedAt < 8000) return [key, previous];
+    try {
+      const result = await probeExit(listener);
+      const unchanged = previous?.ok && previous.identity === identity && previous.ip === result.ip && previous.country === result.country;
+      return [key, { ...result, ok: true, identity, vpnNode: key === 'vpn' ? vpnExit : undefined,
+        failures: 0, healthySince: unchanged ? previous.healthySince : result.checkedAt }];
+    } catch {
+      const failures = previous?.identity === identity ? (previous.failures || 0) + 1 : 1;
+      if (failures === 1 && previous?.ok && previous.identity === identity) return [key, { ...previous, failures }];
+      return [key, { ok: false, checkedAt: Date.now(), identity, failures }];
+    }
+  }));
+  if (config !== appliedConfig || !connected) return;
+  if (keys.includes('vpn')) {
+    const after = await getVpnExit().catch(() => null);
+    if (after !== vpnExit) {
+      vpnExit = after;
+      health = Object.fromEntries(updates.filter(([key, data]) => key !== 'vpn' && data));
+      return;
+    }
+  }
+  health = Object.fromEntries(updates.filter(([, data]) => data));
 }
 
 function currentConfigYaml() {
@@ -170,16 +243,31 @@ function refreshAppNetwork(changedProcess) {
     if (changedProcess) pendingAppConnections.add(changedProcess.toLowerCase());
     const adaptersChanged = JSON.stringify(previousAdapters) !== JSON.stringify(nextAdapters);
     adapters = nextAdapters;
-    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0) {
-      if (adaptersChanged) broadcast();
+    uplinks = next;
+    const oldDecisions = decisions;
+    const context = routingContext();
+    const nextDecisions = Object.fromEntries(store.data.appRules.map((rule) => {
+      const process = rule.process.toLowerCase();
+      const before = oldDecisions[process];
+      const decision = evaluateRule(rule, context, before);
+      if (before && (before.action !== decision.action || before.adapterId !== decision.adapterId || before.vpnNode !== decision.vpnNode)) {
+        if (!before.reserve || decision.reserve || decision.action === 'block' || rule.country) pendingAppConnections.add(process);
+        events.push({ process, message: decision.reason || (before.reserve ? 'Основной маршрут восстановлен' : 'Применён новый маршрут') });
+      }
+      return [process, decision];
+    }));
+    decisions = nextDecisions;
+    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0
+        && JSON.stringify(oldDecisions) === JSON.stringify(nextDecisions)) {
+      if (adaptersChanged || connected && Object.keys(health).length) broadcast();
       return;
     }
-    uplinks = next;
     try {
       await applyConfig();
     } catch (error) {
       uplinks = previous;
       adapters = previousAdapters;
+      decisions = oldDecisions;
       throw error;
     }
     if (connected) networkEvents(events);
@@ -197,7 +285,15 @@ function refreshAppNetwork(changedProcess) {
 }
 
 function hasNetworkRule(rule) {
-  return rule.trustedWifi || rule.action === 'wifi' || rule.action === 'ethernet';
+  return rule.trustedWifi || rule.action === 'wifi' || rule.action === 'ethernet' || rule.fallback || rule.country;
+}
+
+async function assignProbePorts() {
+  if (process.platform !== 'win32') return;
+  const keys = new Set([...ROUTES, ...store.data.appRules.filter((rule) => rule.adapterId && ROUTES.includes(rule.action))
+    .map((rule) => routeKey(rule.action, rule.adapterId))]);
+  const ports = await Promise.all([...keys].map(async (key) => [key, probePorts[key] || await freePort()]));
+  probePorts = Object.fromEntries(ports);
 }
 
 // ---------- Подключение ----------
@@ -224,10 +320,7 @@ async function connect() {
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
   if (s.tun && !(await canTun())) throw needAdminError();
-  if (process.platform === 'win32') {
-    const ports = await Promise.all(Object.keys(CHANNELS).map(freePort));
-    probePorts = Object.fromEntries(Object.keys(CHANNELS).map((kind, index) => [kind, ports[index]]));
-  }
+  await assignProbePorts();
   await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
   await applyConfig();
@@ -248,6 +341,8 @@ async function disconnect() {
   }
   await core.stop();
   activeObservations.clear();
+  health = {};
+  vpnExit = null;
   connected = false;
   connectedAt = 0;
   broadcast();
@@ -728,6 +823,18 @@ function registerIpc() {
   });
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
+  handle('apps:firewall:get', (process) => firewallStatus(store.data.appRules.find((rule) => rule.process === process)?.path));
+  handle('apps:firewall:set', async (process, enable) => {
+    const rule = store.data.appRules.find((item) => item.process === process);
+    if (!rule?.path) throw new Error('Добавьте приложение выбором файла .exe');
+    if (enable && !store.data.settings.systemProxy) throw new Error('Для этого режима включите системный прокси Halo');
+    return configureFirewall(rule.path, enable === true);
+  });
+  handle('apps:preview-rule', previewRule);
+  handle('apps:primary', async (process) => {
+    delete decisions[String(process).toLowerCase()];
+    await refreshAppNetwork(process);
+  });
   handle('apps:observed', (process) => appObservations.get(String(process).toLowerCase()) || null);
   handle('apps:network-events:clear', () => { store.data.networkEvents = []; store.save(); broadcast(); });
   handle('apps:probe', async (kind) => {
@@ -743,7 +850,7 @@ function registerIpc() {
       throw new Error(listener ? 'Не удалось проверить выход по этому каналу' : error.message);
     }
   });
-  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId, adapterId }) => {
+  handle('apps:rule', async ({ process, name, icon, path: exePath, action, trust, expectedWifiId, adapterId, fallback, country, returnMode }) => {
     if (typeof process !== 'string' || !/^[^,()\\/\r\n]+\.exe$/i.test(process)) throw new Error('Некорректное имя программы');
     if (action !== null && !['vpn', 'rules', 'direct', 'block', 'wifi', 'ethernet'].includes(action)) throw new Error('Неизвестный маршрут');
     const network = trust ? (await currentUplinks()).wifi : null;
@@ -751,15 +858,29 @@ function registerIpc() {
     const rules = store.data.appRules;
     const matches = (rule) => rule.process.toLowerCase() === process.toLowerCase();
     const previous = rules.find(matches);
+    if (action === null && previous?.path && ['configured', 'partial'].includes(await firewallStatus(previous.path))) {
+      throw new Error('Сначала снимите системную блокировку этого приложения');
+    }
     if (adapterId != null && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(adapterId)) throw new Error('Некорректный идентификатор адаптера');
     const next = { process, name, icon, path: exePath, action, routeUpdatedAt: Date.now() };
     next.adapterId = adapterId === undefined && previous?.action === action ? previous.adapterId : adapterId || undefined;
+    if (ROUTES.includes(action)) {
+      const backup = fallback === undefined ? previous?.fallback : fallback;
+      const policyCountry = country === undefined ? previous?.country : country;
+      if (backup && !['block', ...ROUTES.filter((route) => route !== action)].includes(backup)) {
+        if (fallback !== undefined) throw new Error('Выберите другой резервный маршрут');
+      } else if (backup) next.fallback = backup;
+      if (policyCountry && !/^[A-Z]{2}$/.test(policyCountry)) throw new Error('Введите двухбуквенный код страны');
+      if (policyCountry) next.country = policyCountry;
+      next.returnMode = (returnMode || previous?.returnMode) === 'manual' ? 'manual' : 'automatic';
+    }
     if (trust) next.trustedWifi = { id: network.id, name: network.name };
     else if (trust === undefined && previous?.trustedWifi) next.trustedWifi = previous.trustedWifi;
     store.data.appRules = action === null ? rules.filter((rule) => !matches(rule))
       : previous ? rules.map((rule) => matches(rule) ? next : rule) : [...rules, next];
     store.save();
     try {
+      if (connected) await assignProbePorts();
       await refreshAppNetwork(process);
     } finally {
       broadcast();
@@ -930,6 +1051,8 @@ app.whenReady().then(() => {
     checkingWifi = true;
     try {
       await refreshAppNetwork();
+      await refreshChannelHealth();
+      if (Object.keys(health).length) await refreshAppNetwork();
     } catch (error) {
       send('error', { message: `Не удалось применить правила Wi-Fi: ${error.message}` });
     } finally {

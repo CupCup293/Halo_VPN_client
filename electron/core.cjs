@@ -143,6 +143,7 @@ class Core extends EventEmitter {
       method,
       headers: { Authorization: `Bearer ${this.controller.secret}`, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000),
     });
     if (res.status === 204) return null;
     const text = await res.text();

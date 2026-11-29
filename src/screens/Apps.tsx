@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { halo, type AppAction, type AppRule, type NetworkAdapter, type RouteObservation, type WifiNetwork } from '../api';
 import { ExitChecks } from '../components/ExitChecks';
 import { RouteDetails } from '../components/RouteDetails';
+import { AppPolicy } from '../components/AppPolicy';
 import { Icon, Segmented, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 
@@ -158,8 +159,7 @@ export function Apps() {
                   {a.icon ? <img src={a.icon} className="app-icon" alt="" /> : <span className="app-icon letter">{a.name[0]?.toUpperCase()}</span>}
                   <b className="app-name ellipsis">{a.name}</b>
                   <span className="mono muted grow ellipsis">{a.process}</span>
-                  {state.connected && (a.trustedWifi && state.uplinks?.wifi?.id !== a.trustedWifi.id
-                    || (a.action === 'wifi' || a.action === 'ethernet') && !state.uplinks?.[a.action]) && <span className="muted">Заблокировано</span>}
+                  {state.connected && state.decisions?.[a.process.toLowerCase()]?.action === 'block' && <span className="muted">Заблокировано</span>}
                   <Segmented size="sm" accent={a.action === 'vpn'} value={a.action} options={a.action === 'block' ? [...ACTIONS, { value: 'block', label: 'Блок' }] : ACTIONS} onChange={(v) => setAction(a, v)} />
                   {tab === 'saved' && (
                     <>
@@ -196,6 +196,9 @@ export function Apps() {
                         <span className="muted" key={`${event.at}-${index}`}>{new Date(event.at).toLocaleTimeString()} · {event.message}</span>
                       ))}
                     </div>
+                  )}
+                  {tab === 'saved' && settingsProcess === a.process && (
+                    <AppPolicy key={a.routeUpdatedAt || 0} rule={a} state={state} />
                   )}
                   {tab === 'saved' && settingsProcess === a.process && (
                     <div className="note app-network-settings">

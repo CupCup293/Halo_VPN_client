@@ -2,6 +2,12 @@
 
 export type Mode = 'blocked' | 'except-ru' | 'global' | 'direct';
 export type AppAction = 'vpn' | 'rules' | 'direct' | 'block' | 'wifi' | 'ethernet';
+export type NetworkRoute = 'vpn' | 'wifi' | 'ethernet';
+export interface RouteDecision {
+  action: AppAction;
+  reason?: string;
+  reserve?: boolean;
+}
 
 export interface WifiNetwork {
   id: string;
@@ -81,6 +87,9 @@ export interface AppRule {
   trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
   adapterId?: string;
   routeUpdatedAt?: number;
+  fallback?: NetworkRoute | 'block';
+  country?: string;
+  returnMode?: 'automatic' | 'manual';
 }
 
 export interface UserSite {
@@ -115,6 +124,8 @@ export interface State {
   uplinks?: Partial<Record<'wifi' | 'ethernet', WifiNetwork>>;
   adapters?: NetworkAdapter[];
   networkEvents?: NetworkEvent[];
+  channelHealth?: Record<string, { ip?: string; country?: string | null; ok: boolean; checkedAt: number }>;
+  decisions?: Record<string, RouteDecision>;
 }
 
 /** Служба Halo Service: запускает ядро с правами SYSTEM, чтобы TUN работал без администратора. */

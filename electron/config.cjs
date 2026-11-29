@@ -1,10 +1,13 @@
 // Сборка итогового конфига mihomo из подписки, настроек и правил приложений.
 const yaml = require('js-yaml');
+const { createHash } = require('node:crypto');
 
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
 const UPLINKS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET' };
 const { CHANNELS } = require('./network-diagnostics.cjs');
+const VERIFIED_PREFIX = 'HALO-VERIFIED-';
+const verifiedGroup = (node) => VERIFIED_PREFIX + createHash('sha256').update(node).digest('hex').slice(0, 24);
 // Адрес замера пинга. gstatic через многие VPN-узлы не открывается (таймаут у всех), Cloudflare отвечает стабильно.
 const TEST_URL = 'https://cp.cloudflare.com/generate_204';
 
@@ -79,7 +82,8 @@ function andProcess(processName, matcher) {
 function uniqueNames(proxies, reserved = []) {
   const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), ...reserved, 'DIRECT', 'REJECT']);
   return proxies.map((p) => {
-    const base = String(p.name || `${p.server}:${p.port}`).trim();
+    const label = String(p.name || `${p.server}:${p.port}`).trim();
+    const base = label.startsWith(VERIFIED_PREFIX) ? `Подписка ${label}` : label;
     let name = base;
     for (let suffix = 2; used.has(name); suffix++) name = `${base} (${suffix})`;
     used.add(name);
@@ -102,10 +106,12 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
   const rules = [];
 
   for (const rule of appRules) {
-    if (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id) {
+    if (rule.policyBlocked || (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id)) {
       rules.push(`PROCESS-NAME,${rule.process},REJECT`);
     } else if (Object.hasOwn(UPLINKS, rule.action)) {
       rules.push(`PROCESS-NAME,${rule.process},${adapterFor(rule, uplinks, adapters)?.interfaceName ? adapterOutbound(rule) : 'REJECT'}`);
+    } else if (rule.action === 'vpn' && (rule.fallback || rule.country)) {
+      rules.push(`PROCESS-NAME,${rule.process},${rule.vpnNode ? verifiedGroup(rule.vpnNode) : VPN}`);
     }
   }
 
@@ -169,11 +175,11 @@ const RU_EXIT = /\u{1F1F7}\u{1F1FA}|росси|(^|[^а-яё])рф([^а-яё]|$)|
 const isRuExit = (name) => RU_EXIT.test(name);
 
 /** Возвращает объект конфига mihomo. */
-function buildConfig({ proxies, settings, appRules = [], userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
+function buildConfig({ proxies, settings, appRules = [], routingRules = appRules, userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const bindings = new Map();
   for (const [kind, name] of Object.entries(UPLINKS)) {
-    if (uplinks[kind]?.interfaceName && (probePorts[kind] || appRules.some((rule) => rule.action === kind && !rule.adapterId))) {
+    if (uplinks[kind]?.interfaceName && (probePorts[kind] || routingRules.some((rule) => rule.action === kind && !rule.adapterId))) {
       bindings.set(name, uplinks[kind]);
     }
   }
@@ -184,6 +190,7 @@ function buildConfig({ proxies, settings, appRules = [], userSites = [], control
   }
   const list = uniqueNames(proxies || [], bindings.keys());
   const names = list.map((p) => p.name);
+  const verifiedNodes = [...new Set(routingRules.map((rule) => rule.vpnNode).filter((node) => names.includes(node)))];
   const autoNames = names.filter((n) => !isRuExit(n));
   const directUplinks = [...bindings].map(([name, adapter]) => ({
     name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': adapter.interfaceName,
@@ -233,16 +240,23 @@ function buildConfig({ proxies, settings, appRules = [], userSites = [], control
     proxies: [...list, ...directUplinks],
     'proxy-groups': [
       { name: VPN, type: 'select', proxies: [AUTO, ...names] },
+      ...verifiedNodes.map((node) => ({ name: verifiedGroup(node), type: 'select', proxies: [node] })),
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
       { name: AUTO, type: 'url-test', proxies: autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
     ],
-    rules: buildRules({ settings: s, appRules, userSites, uplinks, adapters }),
+    rules: buildRules({
+      settings: s,
+      appRules: routingRules.map((rule) => rule.vpnNode && !names.includes(rule.vpnNode)
+        ? { ...rule, vpnNode: undefined, policyBlocked: true } : rule),
+      userSites, uplinks, adapters,
+    }),
   };
   if (Object.keys(probePorts).length) {
     cfg.listeners = Object.entries(probePorts)
-      .filter(([kind]) => kind === 'vpn' ? names.length : bindings.has(CHANNELS[kind]))
-      .map(([kind, port]) => ({
-        name: `halo-probe-${kind}`, type: 'http', listen: '127.0.0.1', port, proxy: CHANNELS[kind],
+      .map(([key, port]) => [key, port, key.includes(':') ? `HALO-ADAPTER-${key.split(':')[1]}` : CHANNELS[key]])
+      .filter(([key, , proxy]) => key === 'vpn' ? names.length : bindings.has(proxy))
+      .map(([key, port, proxy]) => ({
+        name: `halo-probe-${key.replace(':', '-')}`, type: 'http', listen: '127.0.0.1', port, proxy,
         users: [{ username: 'halo-check', password: controller.secret }],
       }));
   }
