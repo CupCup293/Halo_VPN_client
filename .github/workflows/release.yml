@@ -1,9 +1,7 @@
 name: Release
 
-# Релиз собирается при:
-#  - push тега v<версия> (версия должна совпадать с package.json);
-#  - изменении package.json в main;
-#  - ручном запуске (Actions → Release → Run workflow).
+# Изменение версии в main или release/** запускает проверочную сборку.
+# Публикация запускается тегом v<версия> или вручную из main.
 on:
   push:
     branches: [main, 'release/**']
@@ -129,7 +127,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: [version, windows, linux]
     runs-on: ubuntu-latest
     permissions:
