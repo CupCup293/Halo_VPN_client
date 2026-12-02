@@ -12,17 +12,24 @@ const encoded = (script) => Buffer.from(script, 'utf16le').toString('base64');
 const powershell = () => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const args = (script) => ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded(script)];
 const ruleName = (exePath) => 'HaloVPN-App-' + createHash('sha256').update(exePath.toLowerCase()).digest('hex').slice(0, 32);
+const unavailableProfiles = 'Where-Object { $_.Enabled -ne "True" -or $_.AllowLocalFirewallRules -eq "False" }';
+
+function statusScript(exePath) {
+  return [
+    `$rule = Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object Name -eq ${quote(ruleName(exePath))}`,
+    'if (!$rule) { return "absent" }',
+    '$profiles = Get-NetFirewallProfile -PolicyStore ActiveStore',
+    '$program = ($rule | Get-NetFirewallApplicationFilter).Program',
+    '$addresses = ($rule | Get-NetFirewallAddressFilter).RemoteAddress',
+    `if ($rule.Group -eq ${quote(GROUP)} -and $rule.Action -eq "Block" -and $rule.Direction -eq "Outbound" -and $rule.Enabled -eq "True" -and $rule.Profile -eq "Any" -and $program -eq ${quote(exePath)} -and !($profiles | ${unavailableProfiles}) -and $addresses.Count -eq 3 -and !((${REMOTE.map(quote).join(',')}) | Where-Object { $_ -notin $addresses })) { return "configured" }; return "partial"`,
+  ].join('\n');
+}
 
 async function firewallStatus(exePath) {
   if (process.platform !== 'win32' || !exePath) return 'unknown';
   const script = [
     '$ErrorActionPreference = "Stop"',
-    `$rule = Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object Name -eq ${quote(ruleName(exePath))}`,
-    'if (!$rule) { "absent"; exit }',
-    '$profiles = Get-NetFirewallProfile -PolicyStore ActiveStore',
-    '$program = ($rule | Get-NetFirewallApplicationFilter).Program',
-    '$addresses = ($rule | Get-NetFirewallAddressFilter).RemoteAddress',
-    `if ($rule.Group -eq ${quote(GROUP)} -and $rule.Action -eq "Block" -and $rule.Direction -eq "Outbound" -and $rule.Enabled -eq "True" -and $rule.Profile -eq "Any" -and $program -eq ${quote(exePath)} -and !($profiles | Where-Object Enabled -ne "True") -and $addresses.Count -eq 3 -and !((${REMOTE.map(quote).join(',')}) | Where-Object { $_ -notin $addresses })) { "configured" } else { "partial" }`,
+    statusScript(exePath),
   ].join('\n');
   try {
     const { stdout } = await exec(powershell(), args(script), { windowsHide: true, timeout: 5000 });
@@ -44,7 +51,14 @@ async function configureFirewall(exePath, enabled) {
     `$rule = Get-NetFirewallRule -Name ${name} -PolicyStore PersistentStore -ErrorAction SilentlyContinue`,
     `if ($rule -and $rule.Group -ne ${group}) { exit 3 }`,
     enabled
-      ? `New-Item $marker -Force | Out-Null; if (!$rule) { New-NetFirewallRule -Name ${name} -DisplayName "Halo VPN · блокировка прямого выхода" -Group ${group} -Program ${quote(exePath)} -Direction Outbound -Action Block -Profile Any -Protocol Any -RemoteAddress ${REMOTE.map(quote).join(',')} | Out-Null }`
+      ? [
+          `if (Get-NetFirewallProfile -PolicyStore ActiveStore | ${unavailableProfiles}) { exit 4 }`,
+          'New-Item $marker -Force | Out-Null',
+          '$created = !$rule',
+          `if ($created) { New-NetFirewallRule -Name ${name} -DisplayName "Halo VPN · Kill Switch" -Group ${group} -Program ${quote(exePath)} -Direction Outbound -Action Block -Profile Any -Protocol Any -RemoteAddress ${REMOTE.map(quote).join(',')} | Out-Null }`,
+          `$status = & { ${statusScript(exePath)} }`,
+          `if ($status -ne "configured") { if ($created) { Remove-NetFirewallRule -Name ${name} -PolicyStore PersistentStore }; if (!(Get-NetFirewallRule -Group ${group} -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) { Remove-Item $marker -ErrorAction SilentlyContinue }; exit 4 }`,
+        ].join('\n')
       : `if ($rule) { $rule | Remove-NetFirewallRule }; if (!(Get-NetFirewallRule -Group ${group} -PolicyStore PersistentStore -ErrorAction SilentlyContinue)) { Remove-Item $marker -ErrorAction SilentlyContinue }`,
   ].join('\n');
   const elevated = [
@@ -56,9 +70,11 @@ async function configureFirewall(exePath, enabled) {
   try {
     await exec(powershell(), args(elevated), { windowsHide: true });
   } catch (error) {
-    throw new Error(error.code === 1223 ? 'Windows не получила разрешение администратора' : 'Не удалось изменить правило брандмауэра Windows');
+    if (error.code === 1223) throw new Error('Windows не получила разрешение администратора');
+    if (error.code === 4) throw new Error('Windows не применила Kill Switch. Проверьте, что брандмауэр включён для всех профилей');
+    throw new Error('Не удалось изменить правило брандмауэра Windows');
   }
-  return firewallStatus(exePath);
+  return enabled ? 'configured' : 'absent';
 }
 
 module.exports = { configureFirewall, firewallStatus };

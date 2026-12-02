@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
+const KILL_SWITCH_PORT = 17893;
 const UPLINKS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET' };
 const { CHANNELS } = require('./network-diagnostics.cjs');
 const VERIFIED_PREFIX = 'HALO-VERIFIED-';
@@ -80,11 +81,11 @@ function andProcess(processName, matcher) {
   return `AND,((PROCESS-NAME,${processName}),(${clean})),${VPN}`;
 }
 
-function uniqueNames(proxies, reserved = []) {
-  const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), ...reserved, 'DIRECT', 'REJECT']);
+function uniqueNames(proxies) {
+  const used = new Set([VPN, AUTO, ...Object.values(UPLINKS), 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
   return proxies.map((p) => {
     const label = String(p.name || `${p.server}:${p.port}`).trim();
-    const base = label.startsWith(VERIFIED_PREFIX) ? `Подписка ${label}` : label;
+    const base = /^(HALO-VERIFIED-|HALO-ADAPTER-)/i.test(label) ? `Подписка ${label}` : label;
     let name = base;
     for (let suffix = 2; used.has(name); suffix++) name = `${base} (${suffix})`;
     used.add(name);
@@ -176,7 +177,7 @@ const RU_EXIT = /\u{1F1F7}\u{1F1FA}|росси|(^|[^а-яё])рф([^а-яё]|$)|
 const isRuExit = (name) => RU_EXIT.test(name);
 
 /** Возвращает объект конфига mihomo. */
-function buildConfig({ proxies, preferredSubscription, settings, appRules = [], routingRules = appRules, userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {} }) {
+function buildConfig({ proxies, preferredSubscription, settings, appRules = [], routingRules = appRules, userSites = [], controller, bindInterface, uplinks = {}, adapters = [], probePorts = {}, killSwitch = false }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const bindings = new Map();
   for (const [kind, name] of Object.entries(UPLINKS)) {
@@ -189,12 +190,13 @@ function buildConfig({ proxies, preferredSubscription, settings, appRules = [], 
     const adapter = adapterFor(rule, uplinks, adapters);
     if (adapter) bindings.set(adapterOutbound(rule), adapter);
   }
-  const list = uniqueNames(proxies || [], bindings.keys());
+  const list = uniqueNames(proxies || []);
   const names = list.map((p) => p.name);
   const verifiedNodes = [...new Set(routingRules.map((rule) => rule.vpnNode).filter((node) => names.includes(node)))];
   const autoNames = list.filter((proxy) => !isRuExit(proxy.sourceName || proxy.name)).map((proxy) => proxy.name);
-  const preferredNames = list.filter((proxy) => preferredSubscription && proxy.sourceProfile === preferredSubscription).map((proxy) => proxy.name);
-  const preferredAutoNames = autoNames.filter((name) => preferredNames.includes(name));
+  const eligible = autoNames.length ? autoNames : names;
+  const preferred = new Set(list.filter((proxy) => preferredSubscription && proxy.sourceProfile === preferredSubscription).map(({ name }) => name));
+  const autoPool = [...eligible.filter((name) => preferred.has(name)), ...eligible.filter((name) => !preferred.has(name))];
   const directUplinks = [...bindings].map(([name, adapter]) => ({
     name, type: 'direct', udp: true, 'ip-version': 'ipv4', 'interface-name': adapter.interfaceName,
   }));
@@ -248,7 +250,7 @@ function buildConfig({ proxies, preferredSubscription, settings, appRules = [], 
       { name: VPN, type: 'select', proxies: [AUTO, ...names] },
       ...verifiedNodes.map((node) => ({ name: verifiedGroup(node), type: 'select', proxies: [node] })),
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
-      { name: AUTO, type: 'url-test', proxies: preferredAutoNames.length ? preferredAutoNames : preferredNames.length ? preferredNames : autoNames.length ? autoNames : names.length ? names : ['REJECT'], url: TEST_URL, interval: 120, tolerance: 50, lazy: false },
+      { name: AUTO, type: 'url-test', proxies: autoPool.length ? autoPool : ['REJECT'], url: TEST_URL, interval: 30, tolerance: 30, lazy: false },
     ],
     rules: buildRules({
       settings: s,
@@ -265,6 +267,10 @@ function buildConfig({ proxies, preferredSubscription, settings, appRules = [], 
         name: `halo-probe-${key.replace(':', '-')}`, type: 'http', listen: '127.0.0.1', port, proxy,
         users: [{ username: 'halo-check', password: controller.secret }],
       }));
+  }
+  if (killSwitch) {
+    cfg.listeners ??= [];
+    cfg.listeners.push({ name: 'halo-kill-switch', type: 'mixed', listen: '127.0.0.1', port: KILL_SWITCH_PORT, proxy: VPN });
   }
 
   // Рядом работает чужой TUN: выпускаем трафик прямо через сетевую карту, иначе «напрямую» уйдёт в чужой VPN.
@@ -288,4 +294,4 @@ function toYaml(cfg) {
   return yaml.dump(cfg, { lineWidth: -1, noRefs: true, quotingType: '"' });
 }
 
-module.exports = { buildConfig, buildRules, toYaml, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, isRuExit, adapterFor };
+module.exports = { buildConfig, buildRules, toYaml, uniqueNames, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, isRuExit, adapterFor };

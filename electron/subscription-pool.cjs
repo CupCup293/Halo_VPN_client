@@ -33,9 +33,13 @@ function mergedSubscription(profiles) {
 }
 
 function shortlist(profiles, previous) {
-  return [...profiles].filter(({ proxies }) => proxies.length)
+  const eligible = profiles.filter(({ proxies }) => proxies.length);
+  const best = [...eligible]
     .sort((a, b) => (previous[b.id]?.working ?? b.proxies.length) - (previous[a.id]?.working ?? a.proxies.length))
-    .slice(0, 3);
+    .slice(0, 2);
+  const next = eligible.filter((profile) => !best.includes(profile))
+    .sort((a, b) => (previous[a.id]?.checkedAt ?? 0) - (previous[b.id]?.checkedAt ?? 0))[0];
+  return next ? [...best, next] : best;
 }
 
 function rankSubscriptions(profiles, proxies, delays) {

@@ -28,6 +28,8 @@ interface Ctx {
 
 const HaloCtx = createContext<Ctx | null>(null);
 const HISTORY = 60;
+const EMPTY_DELAYS: Record<string, number> = {};
+const scopeFor = (profileId: string | null | undefined, connectedAt: number | undefined) => `${profileId ?? ''}:${connectedAt ?? 0}`;
 
 export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
@@ -35,7 +37,22 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   const [history, setHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
   const [screen, setScreen] = useState<Screen>(() => (location.hash.slice(1) as Screen) || 'home');
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [delays, setDelays] = useState<Record<string, number>>({});
+  const scope = scopeFor(state?.activeProfileId, state?.connectedAt);
+  const scopeRef = useRef(scope);
+  const requestId = useRef(0);
+  scopeRef.current = scope;
+  const [delayCache, setDelayCache] = useState({ scope, values: EMPTY_DELAYS });
+  const delays = delayCache.scope === scope ? delayCache.values : EMPTY_DELAYS;
+  const setScopedDelays = useCallback((forScope: string, update: React.SetStateAction<Record<string, number>>) => {
+    if (scopeRef.current !== forScope) return;
+    setDelayCache((previous) => {
+      const values = previous.scope === forScope ? previous.values : EMPTY_DELAYS;
+      return { scope: forScope, values: typeof update === 'function' ? update(values) : update };
+    });
+  }, []);
+  const setDelays = useCallback((update: React.SetStateAction<Record<string, number>>) => {
+    setScopedDelays(scope, update);
+  }, [scope, setScopedDelays]);
   const [currentNode, setCurrentNode] = useState<string | null>(null);
   const toastId = useRef(0);
 
@@ -75,8 +92,11 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshProxies = useCallback(async () => {
+    const forScope = scopeRef.current;
+    const id = ++requestId.current;
     try {
       const p = await halo.call<{ now: string; auto: string; all: Record<string, { history: { delay: number }[] }> } | null>('proxies:get');
+      if (scopeRef.current !== forScope || requestId.current !== id) return;
       if (!p) return setCurrentNode(null);
       setCurrentNode(p.now === 'Авто · лучший' ? p.auto : p.now);
       const d: Record<string, number> = {};
@@ -85,17 +105,17 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         const last = info.history?.at(-1);
         if (last) d[name] = last.delay || 0;
       }
-      setDelays((prev) => ({ ...prev, ...d }));
+      setScopedDelays(forScope, (prev) => ({ ...prev, ...d }));
     } catch {
       /* ядро не запущено */
     }
-  }, []);
+  }, [setScopedDelays]);
 
   useEffect(() => {
     halo.call<State>('state:get').then(setState);
     const offs = [
       halo.onState(setState),
-      halo.onDelay((d) => setDelays((prev) => ({ ...prev, [d.name]: d.delay }))),
+      halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt), (prev) => ({ ...prev, [d.name]: d.delay }))),
       halo.onTraffic((t) => {
         setTraffic(t);
         setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
@@ -105,7 +125,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
       halo.onUpdate?.((update: UpdateState) => setState((s) => (s ? { ...s, update } : s))) ?? (() => {}),
     ];
     return () => offs.forEach((f) => f());
-  }, [toast, adminAction]);
+  }, [toast, adminAction, setScopedDelays]);
 
   useEffect(() => {
     if (!state?.connected) {

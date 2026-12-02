@@ -22,16 +22,26 @@ const DURATIONS = [
 export function RulePanel({ rule, state, route, wifi }: { rule: AppRule; state: State; route: RouteObservation | null; wifi: WifiNetwork | null | undefined }) {
   const { run } = useHalo();
   const [duration, setDuration] = useState('30');
-  // Системная блокировка брандмауэра из прежних версий: настроить её больше нельзя, но снять — можно.
   const [firewall, setFirewall] = useState<string>('unknown');
   const [firewallBusy, setFirewallBusy] = useState(false);
   useEffect(() => {
     let current = true;
+    setFirewall('unknown');
     if (rule.path) halo.call<string>('apps:firewall:get', rule.process).then((status) => current && setFirewall(status)).catch(() => {});
     return () => {
       current = false;
     };
-  }, [rule.path, rule.process]);
+  }, [rule.path, rule.process, rule.killSwitch]);
+  const armed = Boolean(rule.killSwitch || firewall === 'configured' || firewall === 'partial');
+  const switching = async () => {
+    setFirewallBusy(true);
+    try {
+      const status = await run<string>('apps:firewall:set', rule.process, !armed);
+      if (status) setFirewall(status);
+    } finally {
+      setFirewallBusy(false);
+    }
+  };
   const temp = state.routing?.temporary[rule.process.toLowerCase()];
   const blocked = state.connected && state.decisions?.[rule.process.toLowerCase()]?.action === 'block';
   const stale = route && rule.routeUpdatedAt && (Date.parse(route.start || '') || route.observedAt) < rule.routeUpdatedAt;
@@ -75,29 +85,27 @@ export function RulePanel({ rule, state, route, wifi }: { rule: AppRule; state: 
         </div>
         <Toggle
           on={!!rule.trustedWifi}
-          disabled={!rule.trustedWifi && !wifi}
+          disabled={Boolean(rule.killSwitch) || (!rule.trustedWifi && !wifi)}
           onChange={(on) => run('apps:rule', on ? { ...rule, trust: true, expectedWifiId: wifi?.id } : { ...rule, trust: false })}
         />
       </div>
 
-      {(firewall === 'configured' || firewall === 'partial') && (
+      {state.platform === 'win32' && (
         <div className="rule-panel-row">
           <div className="grow col">
-            <span className="setting-title">Системная блокировка Windows</span>
-            <span className="muted">Брандмауэр не выпускает {rule.name} в интернет напрямую. Правило осталось от прежней версии Halo</span>
+            <span className="setting-title">Kill Switch при отключении VPN</span>
+            <span className="muted">
+              {!rule.path ? 'Добавьте приложение через выбор файла .exe.'
+                : armed && firewall !== 'configured' ? 'Состояние правила брандмауэра требует проверки.'
+                : armed ? state.connected ? 'Прямой выход заблокирован.' : 'VPN отключён. Прямой выход заблокирован.'
+                : rule.trustedWifi ? 'Для этой защиты сначала выключите Kill Switch по сети Wi-Fi.'
+                : 'Брандмауэр блокирует прямой выход даже после отключения или сбоя Halo.'}
+            </span>
+            {rule.path && (rule.action === 'vpn' || armed) && state.killSwitchPort && (
+              <span className="muted">Укажите в приложении прокси 127.0.0.1:{state.killSwitchPort} (HTTP или SOCKS5).</span>
+            )}
           </div>
-          <button
-            className="btn sm"
-            disabled={firewallBusy}
-            onClick={async () => {
-              setFirewallBusy(true);
-              const status = await run<string>('apps:firewall:set', rule.process, false);
-              if (status) setFirewall(status);
-              setFirewallBusy(false);
-            }}
-          >
-            {firewallBusy ? <span className="spinner" /> : null} Снять
-          </button>
+          <Toggle on={armed} disabled={firewallBusy || !rule.path || (!armed && (rule.action !== 'vpn' || Boolean(rule.trustedWifi)))} onChange={switching} />
         </div>
       )}
 

@@ -1,7 +1,7 @@
 // Простое JSON-хранилище состояния в папке userData.
 const fs = require('node:fs');
 const path = require('node:path');
-const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES } = require('./config.cjs');
+const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES, uniqueNames } = require('./config.cjs');
 const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
 
 const EMPTY = {
@@ -53,7 +53,7 @@ class Store {
         .map(({ groupId, inheritRoute, fallback, country, returnMode, ...rule }) => rule);
       this.data.profiles = this.data.profiles
         .filter((profile) => typeof profile?.id === 'string' && Array.isArray(profile.proxies))
-        .map((profile) => ({ ...profile, proxies: profile.proxies.filter((proxy) => typeof proxy?.name === 'string') }));
+        .map((profile) => ({ ...profile, proxies: uniqueNames(profile.proxies.filter((proxy) => typeof proxy?.name === 'string')) }));
       this.data.userSites = this.data.userSites.filter((site) => typeof site?.domain === 'string');
       this.data.routingProfiles = this.data.routingProfiles.filter((profile) => typeof profile?.id === 'string');
       this.data.routingBindings = [];

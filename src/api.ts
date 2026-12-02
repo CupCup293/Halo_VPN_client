@@ -89,6 +89,7 @@ export interface AppRule {
   action: AppAction;
   icon?: string;
   path?: string;
+  killSwitch?: boolean;
   trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
   adapterId?: string;
   routeUpdatedAt?: number;
@@ -153,6 +154,7 @@ export interface State {
   categories: Record<string, string>;
   connected: boolean;
   connectedAt: number;
+  killSwitchPort?: number | null;
   version?: string;
   platform?: string;
   update?: UpdateState | null;
@@ -216,7 +218,7 @@ interface HaloBridge {
   onTraffic(cb: (t: Traffic) => void): () => void;
   onError(cb: (e: { message: string; code?: string }) => void): () => void;
   onLog(cb: (l: { t: number; line: string }) => void): () => void;
-  onDelay(cb: (d: { name: string; delay: number }) => void): () => void;
+  onDelay(cb: (d: { name: string; delay: number; profileId: string; connectedAt: number }) => void): () => void;
   onUpdate?(cb: (u: UpdateState) => void): () => void;
 }
 

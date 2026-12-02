@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
+const { once } = require('node:events');
 const os = require('node:os');
 const path = require('node:path');
 const { mergedSubscription, MERGED } = require('../electron/subscription-pool.cjs');
@@ -9,6 +11,7 @@ const { updateGeo, filterNameserverPolicy, GEO_MIRRORS } = require('../electron/
 const geodata = require('../electron/geodata.cjs');
 const { buildConfig, toYaml } = require('../electron/config.cjs');
 const { Core } = require('../electron/core.cjs');
+const { freePort } = require('../electron/network-diagnostics.cjs');
 
 /** Минимальный .dat: repeated Entry { string code = 1 } — ровно то, что читает geodata.readCodes. */
 function fakeDat(codes) {
@@ -83,6 +86,88 @@ const root = path.join(__dirname, '..');
 const bin = process.platform === 'win32' ? path.join(root, 'resources', 'core', 'mihomo.exe') : path.join(root, 'resources', 'core-linux', 'mihomo');
 const geoDir = path.join(root, 'resources', 'geo');
 const runnable = fs.existsSync(bin) && fs.existsSync(path.join(geoDir, 'GeoSite.dat')) && (process.platform === 'win32' || process.platform === 'linux');
+
+test('локальный прокси Kill Switch идёт через узел и прекращает доступ при остановке и сбое ядра', {
+  skip: !runnable && 'нет ядра или гео-баз',
+  timeout: 30000,
+}, async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-protected-proxy-'));
+  for (const name of ['GeoIP.dat', 'GeoSite.dat']) fs.copyFileSync(path.join(geoDir, name), path.join(work, name));
+  const upstream = http.createServer();
+  const sockets = new Set();
+  upstream.on('connect', (_request, socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', (bytes) => {
+      if (bytes.toString().startsWith('GET /stream ')) {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\nopen');
+      } else {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-halo\n');
+      }
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const core = new Core({ binPath: bin, workDir: work });
+  try {
+    core.controller.port = await freePort();
+    const port = await freePort();
+    const cfg = buildConfig({
+      proxies: [{ name: 'Local upstream', type: 'http', server: '127.0.0.1', port: upstream.address().port }],
+      settings: { mode: 'direct', mixedPort: 0 },
+      controller: core.controller,
+      killSwitch: true,
+    });
+    cfg.listeners[0].port = port;
+    cfg['proxy-groups'][0].proxies = ['Local upstream'];
+    cfg['proxy-groups'].pop();
+    cfg.dns.enable = false;
+    core.writeConfig(toYaml(cfg));
+    function request(target = '/', keepOpen = false) {
+      return new Promise((resolve, reject) => {
+        const req = http.get({
+          host: '127.0.0.1', port, path: `http://127.0.0.1:9${target}`,
+          headers: { Host: '127.0.0.1:9' }, agent: false,
+        }, (res) => {
+          if (keepOpen) {
+            res.resume();
+            res.on('error', () => {});
+            resolve({ status: res.statusCode, close: new Promise((done) => res.once('close', done)) });
+            return;
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { body += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+          res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.setTimeout(3500, () => req.destroy(new Error('таймаут прокси')));
+      });
+    }
+    await core.start();
+    assert.deepEqual(await request(), { status: 200, body: 'via-halo\n' });
+    const live = await request('/stream', true);
+    assert.equal(live.status, 200);
+    await core.stop();
+    await live.close;
+    await assert.rejects(request(), { code: 'ECONNREFUSED' });
+    await core.start();
+    const liveBeforeCrash = await request('/stream', true);
+    assert.equal(liveBeforeCrash.status, 200);
+    const exited = once(core, 'exit');
+    core.proc.kill();
+    await exited;
+    await liveBeforeCrash.close;
+    await assert.rejects(request(), { code: 'ECONNREFUSED' });
+  } finally {
+    await core.stop();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
 
 test('стабильность ядра: 5 запусков, 30 перезагрузок конфига, без зависаний', { skip: !runnable && 'нет ядра или гео-баз (npm run fetch:resources, --core-linux)', timeout: 180000 }, async () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-core-'));

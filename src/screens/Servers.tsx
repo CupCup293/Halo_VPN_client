@@ -6,12 +6,13 @@ import { useHalo } from '../store';
 import { cleanName, countryCode, delayClass, protocolLabel } from '../util';
 
 const AUTO = 'Авто · лучший';
+const FASTEST_KEY = 'halo:servers-fastest-first';
 
 export function Servers() {
   const { state, run, delays, setDelays, currentNode, refreshProxies, toast } = useHalo();
   const [q, setQ] = useState('');
   const [testing, setTesting] = useState(false);
-  const [fastestFirst, setFastestFirst] = useState(false);
+  const [fastestFirst, setFastestFirst] = useState(() => localStorage.getItem(FASTEST_KEY) === 'true');
   const [region, setRegion] = useState('all');
   const [testingOne, setTestingOne] = useState<string | null>(null);
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
@@ -33,13 +34,13 @@ export function Servers() {
   });
 
   if (fastestFirst) {
-    const rank = (name: string) => delays[name] > 0 ? delays[name] : Infinity;
+    const rank = (name: string) => delays[name] > 0 ? delays[name] : delays[name] === 0 ? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER - 1;
     list.sort((a, b) => rank(a.name) - rank(b.name));
   }
 
   async function testAll() {
     setTesting(true);
-    const r = await run<Record<string, number>>('proxy:testAll');
+    const r = await run<Record<string, number> | null>('proxy:testAll');
     if (r) {
       setDelays((previous) => ({ ...previous, ...Object.fromEntries(nodes.map((n) => [n.name, r[n.name] || 0])) }));
       const alive = nodes.filter((n) => r[n.name] > 0).length;
@@ -95,10 +96,13 @@ export function Servers() {
           </button>
         ))}
         <span className="spacer" />
-        <button className={`chip ${fastestFirst ? 'on' : ''}`} aria-pressed={fastestFirst} onClick={() => setFastestFirst(!fastestFirst)}>
+        <button className={`chip ${fastestFirst ? 'on' : ''}`} aria-pressed={fastestFirst} onClick={() => {
+          localStorage.setItem(FASTEST_KEY, String(!fastestFirst));
+          setFastestFirst(!fastestFirst);
+        }}>
           Сначала быстрые
         </button>
-        <motion.button className={`chip ${currentNode === AUTO ? 'on' : ''}`} whileTap={{ scale: 0.96 }} onClick={() => select(AUTO)}>
+        <motion.button className={`chip ${!state?.selectedNode || state.selectedNode === AUTO ? 'on' : ''}`} aria-pressed={!state?.selectedNode || state.selectedNode === AUTO} whileTap={{ scale: 0.96 }} onClick={() => select(AUTO)}>
           ⚡ Авто · лучший
         </motion.button>
       </div>

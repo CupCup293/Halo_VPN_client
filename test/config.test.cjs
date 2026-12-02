@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { buildRules, buildConfig, VPN } = require('../electron/config.cjs');
+const { buildRules, buildConfig, uniqueNames, VPN, KILL_SWITCH_PORT } = require('../electron/config.cjs');
 const { connectionProcess, observedRoute } = require('../electron/network-diagnostics.cjs');
 
 const base = { mode: 'blocked', categories: { rkn: true, youtube: true, meta: false, twitter: false, ai: false, discord: false, telegram: false } };
@@ -112,9 +112,37 @@ test('привязка к сетевой карте, когда рядом чу�
   assert.equal(buildConfig({ proxies: [], settings: {}, controller: { port: 1, secret: 'x' } })['interface-name'], undefined);
 });
 
-test('«Авто · лучший» перепроверяет задержку каждые 2 минуты', () => {
+test('«Авто · лучший» перепроверяет задержку каждые 30 секунд', () => {
   const cfg = buildConfig({ proxies: [{ name: 'A', type: 'ss', server: 's', port: 1, cipher: 'aes-128-gcm', password: 'p' }], settings: {}, controller: { port: 1, secret: 'x' } });
-  assert.equal(cfg['proxy-groups'][1].interval, 120);
+  assert.equal(cfg['proxy-groups'][1].interval, 30);
+});
+
+test('резервный listen для Kill Switch доступен только на loopback и закреплён за VPN даже в прямом режиме', () => {
+  const options = { proxies: [], settings: { mode: 'direct', allowLan: true }, controller: { port: 1, secret: 'x' } };
+  const cfg = buildConfig({ ...options, killSwitch: true });
+  assert.deepEqual(cfg.listeners, [{
+    name: 'halo-kill-switch', type: 'mixed', listen: '127.0.0.1', port: KILL_SWITCH_PORT, proxy: VPN,
+  }]);
+  assert.deepEqual(cfg['proxy-groups'][1].proxies, ['REJECT']);
+  assert.equal(buildConfig(options).listeners, undefined);
+});
+
+test('имена зарезервированных и одноимённых узлов совпадают в приложении и ядре', () => {
+  const proxies = ['VPN', 'VPN', 'PASS', 'HALO-ADAPTER-123'].map((name) => ({ name }));
+  const nodes = uniqueNames(proxies);
+  assert.deepEqual(nodes.map(({ name }) => name), ['VPN (2)', 'VPN (3)', 'PASS (2)', 'Подписка HALO-ADAPTER-123']);
+  const cfg = buildConfig({ proxies: nodes, controller: { port: 1, secret: 'x' } });
+  assert.deepEqual(cfg.proxies, nodes);
+});
+
+test('предпочтительная российская подписка не вытесняет зарубежный резерв авторежима', () => {
+  const cfg = buildConfig({
+    proxies: [{ name: 'Москва', sourceProfile: 'ru' }, { name: 'Алматы', sourceProfile: 'kz' }],
+    preferredSubscription: 'ru',
+    controller: { port: 1, secret: 'x' },
+  });
+  assert.deepEqual(cfg['proxy-groups'][1].proxies, ['Алматы']);
+  assert.ok(cfg['proxy-groups'][0].proxies.includes('Москва'));
 });
 
 test('адреса серверов резолвятся только через DoH', () => {

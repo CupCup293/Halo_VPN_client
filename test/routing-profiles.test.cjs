@@ -19,7 +19,17 @@ test('архив объединяет одинаковые узлы и выби�
   const scores = rankSubscriptions(candidates, pool.proxies, { 'Алматы · Один': 20, 'Алматы · Два': 31, 'Токио · Два': 80 });
   assert.equal(scores[0].id, 'b');
   const config = buildConfig({ proxies: pool.proxies, preferredSubscription: 'b', controller: { port: 9097, secret: 'test' } });
-  assert.deepEqual(config['proxy-groups'].find(({ name }) => name === AUTO).proxies, ['Алматы · Два', 'Токио · Два']);
+  assert.deepEqual(config['proxy-groups'].find(({ name }) => name === AUTO).proxies, [
+    'Алматы · Два', 'Токио · Два', 'Алматы · Один', 'Париж · Один', 'Цюрих · Один', 'Рига · Три', 'Рига · Четыре',
+  ]);
+});
+
+test('каждый невыбранный кандидат периодически получает замеры', () => {
+  const profiles = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id, proxies: [{}] }));
+  const past = { a: { working: 3, checkedAt: 10 }, b: { working: 2, checkedAt: 10 }, c: { working: 1, checkedAt: 10 } };
+  assert.deepEqual(shortlist(profiles, past).map(({ id }) => id), ['a', 'b', 'd']);
+  past.d = { working: 0, checkedAt: 20 };
+  assert.deepEqual(shortlist(profiles, past).map(({ id }) => id), ['a', 'b', 'e']);
 });
 
 test('временный маршрут сохраняет ограничения группы и после срока возвращает актуальный маршрут', () => {
