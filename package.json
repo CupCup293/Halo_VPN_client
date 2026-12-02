@@ -1,9 +1,10 @@
 {
   "name": "halo-vpn",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Halo VPN",
   "main": "electron/main.cjs",
   "private": true,
+  "repository": "github:CupCup293/Halo_VPN_client",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env VITE_DEV=1 electron .\"",
     "build": "npm run build:service && tsc --noEmit && vite build",
@@ -11,12 +12,17 @@
     "snap": "vite build && cross-env HALO_SNAP=.shots/electron electron .",
     "test": "node --test",
     "dist": "npm run build && electron-builder --win",
-    "build:service": "node scripts/build-service.cjs"
+    "build:service": "node scripts/build-service.cjs",
+    "fetch:resources": "node scripts/fetch-resources.cjs --geo",
+    "dist:linux": "npm run build && node scripts/fetch-resources.cjs --geo --core-linux && electron-builder --linux",
+    "dist:offline": "npm run build && node scripts/fetch-resources.cjs --geo && electron-builder --win --config electron-builder.offline.cjs"
   },
   "dependencies": {
     "js-yaml": "^4.1.0"
   },
   "devDependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "@fontsource-variable/manrope": "^5.3.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
@@ -43,20 +49,20 @@
       "electron/**",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "resources/core",
-        "to": "core"
-      },
-      {
-        "from": "resources/service",
-        "to": "service"
-      }
-    ],
     "win": {
       "target": "nsis",
       "requestedExecutionLevel": "asInvoker",
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "resources/core",
+          "to": "core"
+        },
+        {
+          "from": "resources/service",
+          "to": "service"
+        }
+      ]
     },
     "nsis": {
       "include": "build/installer.nsh",
@@ -75,6 +81,30 @@
         ]
       }
     ],
-    "copyright": "Halo VPN"
+    "copyright": "Halo VPN",
+    "linux": {
+      "target": [
+        "AppImage",
+        "tar.gz"
+      ],
+      "category": "Network",
+      "icon": "build/icon.png",
+      "executableName": "halo-vpn",
+      "artifactName": "Halo-${version}-linux-${arch}.${ext}",
+      "synopsis": "VPN-клиент на ядре mihomo",
+      "extraResources": [
+        {
+          "from": "resources/core-linux",
+          "to": "core"
+        },
+        {
+          "from": "resources/geo",
+          "to": "geo"
+        }
+      ]
+    }
+  },
+  "author": {
+    "name": "Halo VPN"
   }
 }

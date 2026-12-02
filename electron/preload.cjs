@@ -24,4 +24,5 @@ contextBridge.exposeInMainWorld('halo', {
   onError: (cb) => on('error', cb),
   onLog: (cb) => on('log', cb),
   onDelay: (cb) => on('delay', cb),
+  onUpdate: (cb) => on('update', cb),
 });

@@ -23,7 +23,6 @@ export function Profiles() {
   const pool = state.subscriptionPool;
   const profiles = state.profiles.filter((profile) => profile.id !== pool?.id);
   const merged = state.profiles.find((profile) => profile.id === pool?.id);
-  const winner = pool?.scores.find((score) => score.id === pool.selected);
 
   // В поле можно вставить сразу несколько ссылок — через пробел или с новой строки.
   async function importUrl(raw = url) {
@@ -77,30 +76,6 @@ export function Profiles() {
         )}
       </header>
 
-      {merged && pool && (
-        <Card>
-          <div className="row-between">
-            <div className="grow col">
-              <b>Все подписки</b>
-              <span>{profiles.length} подписок · {merged.nodes.length} серверов</span>
-              <span className="muted">{winner ? `Авто выбрало «${winner.name}» · работают ${winner.working} из ${winner.total}` : 'Авто проверяет до трёх подписок и выбирает ту, где ответило больше серверов.'}</span>
-            </div>
-            <button className="btn sm" disabled={state.activeProfileId === pool.id} onClick={() => run('profile:select', pool.id)}>
-              {state.activeProfileId === pool.id ? 'Выбрано' : 'Использовать все'}
-            </button>
-            <button className="btn btn-accent sm" disabled={!state.connected || state.activeProfileId !== pool.id || pool.scanning} onClick={() => run('profile:scan')}>
-              {pool.scanning ? 'Проверка…' : 'Сравнить сейчас'}
-            </button>
-          </div>
-          {pool.scores.length > 0 && <details>
-            <summary>Результаты проверок</summary>
-            {pool.scores.map((score) => (
-              <div key={score.id}>{score.name} · {score.working} из {score.total}{score.median != null && ` · ${score.median} мс`}</div>
-            ))}
-          </details>}
-        </Card>
-      )}
-
       <motion.div className="profile-grid" variants={listVariants} initial="hidden" animate="show">
         <AnimatePresence>
           {profiles.map((p) => (
@@ -115,6 +90,18 @@ export function Profiles() {
               onUpdate={update}
             />
           ))}
+          {merged && (
+            <ProfileCard
+              key={merged.id}
+              profile={merged}
+              active={merged.id === state.activeProfileId}
+              updating={updating}
+              renaming={renaming}
+              setRenaming={setRenaming}
+              saveName={saveName}
+              onUpdate={update}
+            />
+          )}
         </AnimatePresence>
       </motion.div>
 
@@ -138,7 +125,7 @@ export function Profiles() {
 
       <Card className="settings-list" delay={0.12}>
         <div className="setting">
-          <span className="grow">Автообновление каждые {s.updateSubsHours} ч</span>
+          <span className="grow">{s.updateSubsHours > 0 ? `Автообновление каждые ${s.updateSubsHours} ч` : 'Автообновление выключено'}</span>
           <Toggle on={s.updateSubsHours > 0} onChange={(on) => run('settings:set', { updateSubsHours: on ? 12 : 0 })} />
         </div>
         <div className="setting">
@@ -170,7 +157,9 @@ function ProfileCard({
   saveName: () => void;
   onUpdate: (id: string) => void;
 }) {
-  const { run, toast } = useHalo();
+  const { state, run, toast } = useHalo();
+  const pool = p.merged ? state?.subscriptionPool : undefined;
+  const winner = pool?.scores.find((score) => score.id === pool.selected);
   const used = p.usage ? p.usage.upload + p.usage.download : 0;
   const total = p.usage?.total || 0;
   const left = total ? Math.max(0, total - used) : 0;
@@ -197,7 +186,7 @@ function ProfileCard({
   }
 
   return (
-    <motion.div className={`profile ${active ? 'active' : ''}`} variants={itemVariants} exit={{ opacity: 0, scale: 0.95 }} layout onClick={() => !active && run('profile:select', p.id)}>
+    <motion.div className={`profile ${active ? 'active' : ''}`} variants={itemVariants} exit={{ opacity: 0, scale: 0.95, transition: { duration: 0.18 } }} layout="position" onClick={() => !active && run('profile:select', p.id)}>
       <div className="profile-head">
         <div className="flag-stack">
           {byCount.slice(0, 3).map(([code]) => (
@@ -205,7 +194,7 @@ function ProfileCard({
           ))}
         </div>
         <div className="grow col">
-          {renaming?.id === p.id ? (
+          {renaming?.id === p.id && !p.merged ? (
             <input
               className="rename-input"
               autoFocus
@@ -221,7 +210,7 @@ function ProfileCard({
               title="Дважды щёлкните, чтобы переименовать"
               onDoubleClick={(e) => {
                 e.stopPropagation();
-                setRenaming({ id: p.id, name: p.name });
+                if (!p.merged) setRenaming({ id: p.id, name: p.name });
               }}
             >
               {p.name}
@@ -277,22 +266,40 @@ function ProfileCard({
         ))}
       </div>
 
+      {pool && (
+        <span className="muted sm-text">
+          {pool.scanning
+            ? 'Сравниваем подписки…'
+            : winner
+              ? `Авто выбрало «${winner.name}» · работают ${winner.working} из ${winner.total}`
+              : 'Авто сравнит подписки и выберет ту, где отвечает больше серверов'}
+        </span>
+      )}
+
       <div className="profile-actions" onClick={(e) => e.stopPropagation()}>
         <button className="btn sm" onClick={() => onUpdate(p.id)} disabled={!!updating}>
           {updating === p.id ? <span className="spinner" /> : <Icon name="refresh" size={14} />} Обновить
         </button>
-        <button className="btn sm" onClick={copyLink}>
-          <Icon name="link" size={14} /> Ссылка
-        </button>
+        {pool ? (
+          <button className="btn sm" disabled={!state?.connected || !active || pool.scanning} title={active ? undefined : 'Сначала выберите «Все подписки»'} onClick={() => run('profile:scan')}>
+            {pool.scanning ? <span className="spinner" /> : null} Сравнить
+          </button>
+        ) : (
+          <button className="btn sm" onClick={copyLink}>
+            <Icon name="link" size={14} /> Ссылка
+          </button>
+        )}
         {p.supportUrl && (
           <button className="btn sm" onClick={() => run('open:external', p.supportUrl)}>
             Поддержка
           </button>
         )}
         <span className="spacer" />
-        <button className="icon-btn" title="Удалить" onClick={() => confirm(`Удалить подписку «${p.name}»?`) && run('profile:remove', p.id)}>
-          <Icon name="trash" size={15} />
-        </button>
+        {!p.merged && (
+          <button className="icon-btn" title="Удалить" onClick={() => confirm(`Удалить подписку «${p.name}»?`) && run('profile:remove', p.id)}>
+            <Icon name="trash" size={15} />
+          </button>
+        )}
       </div>
     </motion.div>
   );

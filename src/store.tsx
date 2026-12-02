@@ -1,6 +1,6 @@
 // Общее состояние приложения: состояние главного процесса, трафик, уведомления.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { halo, type State, type Traffic } from './api';
+import { halo, type State, type Traffic, type UpdateState } from './api';
 
 export type Screen = 'home' | 'servers' | 'rules' | 'apps' | 'profiles' | 'connections' | 'settings';
 
@@ -101,6 +101,8 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
       }),
       halo.onError((e) => toast(e.message, e.code === 'NEED_ADMIN' ? adminAction : undefined)),
+      // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
+      halo.onUpdate?.((update: UpdateState) => setState((s) => (s ? { ...s, update } : s))) ?? (() => {}),
     ];
     return () => offs.forEach((f) => f());
   }, [toast, adminAction]);
@@ -109,13 +111,14 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     if (!state?.connected) {
       setTraffic({ up: 0, down: 0 });
       setHistory({ down: [], up: [] });
-      setCurrentNode(null);
+      // До подключения показываем сервер, выбранный заранее («Авто · лучший» — как отсутствие выбора).
+      setCurrentNode(state?.selectedNode && state.selectedNode !== 'Авто · лучший' ? state.selectedNode : null);
       return;
     }
     refreshProxies();
     const t = setInterval(refreshProxies, 5000);
     return () => clearInterval(t);
-  }, [state?.connected, refreshProxies]);
+  }, [state?.connected, state?.selectedNode, state?.activeProfileId, refreshProxies]);
 
   const value: Ctx = { state, traffic, history, screen, go: setScreen, toasts, toast, closeToast, run, delays, setDelays, currentNode, refreshProxies };
   return <HaloCtx.Provider value={value}>{children}</HaloCtx.Provider>;

@@ -15,8 +15,8 @@
   --accent-deep: #1c2140;
   --orange: #ff9a5c;
   --radius: 16px;
-  --mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
-  font-family: 'Manrope', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  font-family: 'Manrope Variable', 'Manrope', 'Segoe UI', system-ui, sans-serif;
   color: var(--text);
   font-size: 14px;
 }
@@ -208,7 +208,6 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .app-row:last-child { border-bottom: 0; }
 .app-list > div + div { border-top: 1px solid var(--line-soft); }
 .app-network-settings { margin: 0 12px 10px; }
-.app-network-events { max-height: 12rem; }
 .app-icon { width: 28px; height: 28px; border-radius: 7px; flex: none; }
 .app-icon.letter { display: grid; place-items: center; background: var(--accent-2); color: #15161b; font-weight: 800; font-size: 13px; }
 .app-name { width: 200px; font-size: 15px; }
@@ -232,9 +231,12 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .import-input:focus { border-color: var(--accent); }
 .settings-list { padding: 0; gap: 0; }
 .setting { display: flex; align-items: center; gap: 14px; padding: 13px 18px; border-bottom: 1px solid var(--line); }
+.setting { flex-wrap: wrap; }
+.setting > .grow { min-width: 180px; flex-basis: 180px; }
+.setting > .field { max-width: 100%; }
 .setting:last-child { border-bottom: 0; }
 .setting-title { font-weight: 600; font-size: 15px; }
-.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+.settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 
 /* ---------- Уведомления ---------- */
 .toasts { position: fixed; right: 18px; bottom: 48px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
@@ -287,3 +289,33 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .hover-hint { opacity: 0; transition: opacity 0.2s; }
 .profile:hover .hover-hint { opacity: 1; }
 .brand-sub { color: var(--accent); font-weight: 700; }
+
+/* Обновление Halo в настройках */
+.update-progress { height: 4px; margin: 0 18px 12px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.update-progress > div { height: 100%; background: var(--accent, #8c9cff); transition: width 0.25s ease; }
+.update-notes { margin: 0 18px 14px; font-size: 13px; }
+.update-notes summary { cursor: pointer; color: var(--muted, #8d909a); }
+.update-notes pre { margin-top: 8px; white-space: pre-wrap; font-family: inherit; max-height: 220px; overflow: auto; }
+
+/* Раскрывающиеся блоки (Collapse): содержимое не вылезает за анимируемую высоту */
+.collapse { overflow: hidden; }
+.collapse > :first-child { margin-top: 0; }
+
+/* Панель правила приложения (шестерёнка) */
+.rule-panel { margin: 2px 12px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--card-2); overflow: hidden; }
+.rule-panel-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+.rule-panel-row:last-child { border-bottom: 0; }
+.rule-panel-row > .grow { min-width: 220px; flex-basis: 220px; gap: 2px; }
+.rule-panel-row .muted { font-size: 13px; }
+.route-pill { padding: 5px 11px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--card); border: 1px solid var(--line); color: var(--text); white-space: nowrap; }
+.route-pill.vpn { background: var(--accent-deep); border-color: #2a3466; color: var(--accent-2); }
+.route-pill.block { background: rgba(255, 140, 90, 0.1); border-color: rgba(255, 140, 90, 0.3); color: var(--orange, #ff9a6a); }
+.route-pill.unknown { color: var(--muted); }
+
+/* Выбор подписки на главной (работает и до подключения) */
+.hero-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.select-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 11px; background: var(--card); border: 1px solid var(--line); font-weight: 600; cursor: pointer; max-width: 220px; }
+.select-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.select-btn:hover { border-color: #3a3d4a; }
+.select-btn select { position: absolute; inset: 0; opacity: 0; cursor: pointer; font: inherit; }
+.select-btn select option { background: #1d1f26; color: #ececf1; }

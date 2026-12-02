@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { MotionGlobalConfig } from 'framer-motion';
 import { App } from './App';
 import { HaloProvider } from './store';
+// Шрифты вшиты в приложение: без интернета (и без доступа к Google Fonts) интерфейс выглядит так же.
+import '@fontsource-variable/manrope';
+import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 import { installMock } from './mock';
 

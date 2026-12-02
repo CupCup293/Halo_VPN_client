@@ -1,7 +1,7 @@
 // Соединения: график трафика и живой список с приложением, правилом и узлом.
 import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useState } from 'react';
-import type { Connection } from '../api';
+import { halo, type Connection } from '../api';
 import { Card, Icon, Sparkline } from '../components/ui';
 import { RouteDetails, routeLabel } from '../components/RouteDetails';
 import { useHalo } from '../store';
@@ -30,7 +30,8 @@ export function Connections() {
     if (!state?.connected) return setList([]);
     let alive = true;
     const load = async () => {
-      const r = await run<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get');
+      // Опрос раз в 1,5 с: ошибки (ядро перезапускается) не показываем — иначе посыплются одинаковые уведомления.
+      const r = await halo.call<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get').catch(() => null);
       if (alive && r) {
         setList((r.connections || []).sort((a, b) => b.download - a.download));
         setTotals({ up: r.uploadTotal || 0, down: r.downloadTotal || 0 });
@@ -45,7 +46,7 @@ export function Connections() {
   }, [state?.connected, run]);
 
   const query = q.trim().toLowerCase();
-  const shown = list.filter((c) => !query || (c.metadata.host || c.metadata.destinationIP).includes(query) || (c.metadata.process || '').toLowerCase().includes(query)).slice(0, 200);
+  const shown = list.filter((c) => !query || (c.metadata.host || c.metadata.destinationIP || '').toLowerCase().includes(query) || (c.metadata.process || '').toLowerCase().includes(query)).slice(0, 200);
 
   return (
     <div className="screen">

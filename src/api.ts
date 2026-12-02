@@ -57,6 +57,7 @@ export interface Settings {
   startHidden: boolean;
   updateSubsHours: number;
   updateViaProxy: boolean;
+  autoUpdateApp: boolean;
 }
 
 export interface Node {
@@ -77,6 +78,9 @@ export interface Profile {
   usage: { upload: number; download: number; total: number; expire: number } | null;
   supportUrl?: string;
   updatedAt: number;
+  /** «Все подписки»: серверы всех подписок вместе. */
+  merged?: boolean;
+  sources?: number;
 }
 
 export interface AppRule {
@@ -141,12 +145,19 @@ export interface IpInfo {
 export interface State {
   profiles: Profile[];
   activeProfileId: string | null;
+  /** Сервер, выбранный для активной подписки (в том числе до подключения). */
+  selectedNode?: string | null;
   settings: Settings;
   appRules: AppRule[];
   userSites: UserSite[];
   categories: Record<string, string>;
   connected: boolean;
   connectedAt: number;
+  version?: string;
+  platform?: string;
+  update?: UpdateState | null;
+  /** Списки блокировок (гео-базы): когда обновлены, идёт ли обновление, последняя ошибка. */
+  geo?: { updatedAt: number | null; updating: boolean; error: string | null; bundled?: boolean };
   coreVersion: string;
   service: ServiceInfo;
   conflicts: Conflict[];
@@ -165,6 +176,20 @@ export interface ServiceInfo {
   running: boolean;
   outdated: boolean;
   error?: string;
+}
+
+/** Обновление Halo с GitHub Releases. */
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready' | 'error';
+  current: string;
+  canInstall: boolean;
+  latest?: string;
+  notes?: string;
+  page?: string;
+  publishedAt?: number;
+  progress?: number;
+  error?: string;
+  checkedAt?: number;
 }
 
 export interface Traffic {
@@ -192,6 +217,7 @@ interface HaloBridge {
   onError(cb: (e: { message: string; code?: string }) => void): () => void;
   onLog(cb: (l: { t: number; line: string }) => void): () => void;
   onDelay(cb: (d: { name: string; delay: number }) => void): () => void;
+  onUpdate?(cb: (u: UpdateState) => void): () => void;
 }
 
 declare global {

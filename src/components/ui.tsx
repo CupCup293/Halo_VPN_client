@@ -138,6 +138,29 @@ export function Card({ children, className = '', delay = 0 }: { children: ReactN
   );
 }
 
+const EASE = [0.22, 1, 0.36, 1] as const;
+
+/**
+ * Плавное раскрытие и скрытие блока по высоте. Анимируется сама высота, а не масштаб,
+ * поэтому содержимое не сплющивается, а соседние элементы сдвигаются без рывка.
+ */
+export function Collapse({ open, children, className = '' }: { open: boolean; children: ReactNode; className?: string }) {
+  return (
+    <AnimatePresence initial={false}>
+      {open && (
+        <motion.div
+          className={`collapse ${className}`}
+          initial={{ height: 0, opacity: 0 }}
+          animate={{ height: 'auto', opacity: 1, transition: { height: { duration: 0.28, ease: EASE }, opacity: { duration: 0.2, delay: 0.05 } } }}
+          exit={{ height: 0, opacity: 0, transition: { height: { duration: 0.24, ease: EASE }, opacity: { duration: 0.14 } } }}
+        >
+          {children}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
 // Появление списков делает CSS (.stagger > * в styles.css); варианты оставлены пустыми,
 // чтобы содержимое никогда не зависло невидимым.
 export const listVariants = { hidden: {}, show: {} };
@@ -151,10 +174,10 @@ export function Toasts({ items, onClose }: { items: { id: number; message: strin
           <motion.div
             key={t.id}
             className="toast"
+            layout="position"
             initial={{ opacity: 0, x: 40, scale: 0.96 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={{ opacity: 0, x: 40, scale: 0.96 }}
-            transition={{ type: 'spring', stiffness: 400, damping: 30 }}
+            animate={{ opacity: 1, x: 0, scale: 1, transition: { type: 'spring', stiffness: 400, damping: 30 } }}
+            exit={{ opacity: 0, x: 40, scale: 0.96, transition: { duration: 0.18, ease: 'easeIn' } }}
           >
             <Icon name="warning" size={18} className="toast-icon" />
             <span>{t.message}</span>

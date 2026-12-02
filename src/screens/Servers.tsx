@@ -56,7 +56,6 @@ export function Servers() {
   }
 
   async function select(name: string) {
-    if (!state?.connected) return toast('Подключитесь, чтобы выбрать сервер');
     await run('proxy:select', name);
     refreshProxies();
   }
@@ -110,7 +109,7 @@ export function Servers() {
           const active = n.name === currentNode;
           const d = delays[n.name];
           return (
-            <motion.button key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} whileHover={{ y: -2 }} whileTap={{ scale: 0.98 }} onClick={() => select(n.name)} layout>
+            <motion.button key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} whileHover={{ y: -2 }} whileTap={{ scale: 0.98 }} onClick={() => select(n.name)} layout="position">
               <Flag name={n.name} active={active} />
               <div className="grow col">
                 <b className="ellipsis">{cleanName(n.name)}</b>

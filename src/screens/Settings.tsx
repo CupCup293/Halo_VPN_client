@@ -1,8 +1,8 @@
 // Настройки: сеть, DNS, приложение, обход блокировок.
 import { useEffect, useRef, useState } from 'react';
-import { Card, Segmented, Toggle } from '../components/ui';
+import { Card, Collapse, Segmented, Toggle } from '../components/ui';
 import { useHalo } from '../store';
-import { halo } from '../api';
+import { halo, type UpdateState } from '../api';
 
 export function Settings() {
   const { state, run } = useHalo();
@@ -11,6 +11,7 @@ export function Settings() {
   if (!state) return null;
   const s = state.settings;
   const set = (p: object) => run('settings:set', p);
+  const windows = (state.platform ?? 'win32') === 'win32';
 
   return (
     <div className="screen">
@@ -21,10 +22,10 @@ export function Settings() {
         <div className="col gap">
           <h3 className="group-title">Сеть</h3>
           <Card className="settings-list">
-            <Row title="TUN-режим" hint="Весь трафик системы через Halo, нужен для правил приложений">
+            <Row title="TUN-режим" hint={windows ? 'Весь трафик системы через Halo, нужен для правил приложений' : 'Весь трафик системы через Halo; нужны права root или CAP_NET_ADMIN у ядра'}>
               <Toggle on={s.tun} onChange={(tun) => set({ tun })} />
             </Row>
-            <ServiceRow />
+            {windows && <ServiceRow />}
             <Row title="Системный прокси" hint="Для браузеров и приложений">
               <Toggle on={s.systemProxy} onChange={(systemProxy) => set({ systemProxy })} />
             </Row>
@@ -80,7 +81,7 @@ export function Settings() {
 
           <h3 className="group-title">Запуск</h3>
           <Card className="settings-list" delay={0.08}>
-            <Row title="Запускать вместе с Windows" hint="Halo стартует при входе в систему">
+            <Row title={windows ? 'Запускать вместе с Windows' : 'Запускать при входе в систему'} hint="Halo стартует при входе в систему">
               <Toggle on={s.launchAtLogin} onChange={(launchAtLogin) => set({ launchAtLogin })} />
             </Row>
             <Row title="Подключаться при запуске" hint="VPN включается сам, без нажатия кнопки">
@@ -93,6 +94,10 @@ export function Settings() {
 
           <h3 className="group-title">Приложение</h3>
           <Card className="settings-list" delay={0.1}>
+            <UpdateRow />
+            <Row title="Проверять обновления" hint="Раз в 6 часов на GitHub; при подключении — через VPN">
+              <Toggle on={s.autoUpdateApp ?? true} onChange={(autoUpdateApp) => set({ autoUpdateApp })} />
+            </Row>
             <Row title="Ядро">
               <span className="field">{state.coreVersion}</span>
             </Row>
@@ -100,6 +105,24 @@ export function Settings() {
 
           <h3 className="group-title">Обход блокировок</h3>
           <Card className="settings-list" delay={0.12}>
+            <Row
+              title="Списки блокировок"
+              hint={
+                state.geo?.updating
+                  ? 'Обновляем… при подключении — через VPN'
+                  : state.geo?.error
+                    ? `${state.geo.error}. Работает прежняя база`
+                    : state.geo?.updatedAt
+                      ? `Обновлены ${new Date(state.geo.updatedAt).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}`
+                      : state.geo?.bundled
+                        ? 'Встроенная база — работает без интернета'
+                        : 'Скачаются при первом подключении'
+              }
+            >
+              <button className="btn sm" disabled={!!state.geo?.updating} onClick={() => run('geo:update')}>
+                {state.geo?.updating ? <span className="spinner" /> : null} Обновить сейчас
+              </button>
+            </Row>
             <Row title="Обновлять списки ежедневно">
               <Toggle on={s.autoUpdateLists} onChange={(autoUpdateLists) => set({ autoUpdateLists })} />
             </Row>
@@ -136,12 +159,87 @@ function CoreLogs() {
           {open ? 'Скрыть' : 'Показать'}
         </button>
       </div>
-      {open && (
+      <Collapse open={open}>
         <div className="card logs" ref={box}>
           {lines.length ? lines.map((l, i) => <div key={i} className={/level=(error|fatal)/.test(l.line) ? 'orange' : /level=warn/.test(l.line) ? 'accent' : ''}>{clean(l.line)}</div>) : <span className="muted">Пусто — ядро ещё не запускалось</span>}
         </div>
-      )}
+      </Collapse>
     </div>
+  );
+}
+
+function updateHint(u: UpdateState | null | undefined) {
+  if (!u) return 'Проверка обновлений недоступна';
+  switch (u.status) {
+    case 'checking':
+      return 'Проверяем GitHub…';
+    case 'latest':
+      return 'Установлена последняя версия';
+    case 'available':
+      return u.canInstall ? `Доступна версия ${u.latest}` : `Доступна версия ${u.latest} — скачайте её со страницы релиза`;
+    case 'downloading':
+      return `Скачиваем ${u.latest}${u.progress ? ` · ${Math.round(u.progress * 100)}%` : '…'}`;
+    case 'ready':
+      return `Версия ${u.latest} скачана и проверена. Halo закроется, установит её и запустится снова`;
+    case 'error':
+      return u.error || 'Ошибка обновления';
+    default:
+      return 'Обновления ещё не проверялись';
+  }
+}
+
+/** Версия Halo и обновление: проверить → скачать (SHA-256 сверяется) → установить и перезапустить. */
+function UpdateRow() {
+  const { state, run } = useHalo();
+  const [busy, setBusy] = useState(false);
+  const [notes, setNotes] = useState(false);
+  if (!state) return null;
+  const u = state.update;
+  const act = async (channel: string) => {
+    setBusy(true);
+    await run(channel);
+    setBusy(false);
+  };
+  const newer = !!u?.latest && u.latest !== u.current && u.status !== 'latest';
+  const working = busy || u?.status === 'checking' || u?.status === 'downloading';
+  return (
+    <>
+      <Row title={`Halo ${state.version ?? u?.current ?? ''}`} hint={updateHint(u)}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          {u?.status === 'ready' && u.canInstall ? (
+            <button className="btn btn-accent sm" disabled={busy} onClick={() => act('update:install')}>
+              Установить и перезапустить
+            </button>
+          ) : newer && u?.canInstall ? (
+            <button className="btn btn-accent sm" disabled={working} onClick={() => act('update:download')}>
+              {u?.status === 'downloading' ? <span className="spinner" /> : null} {u?.status === 'error' ? 'Повторить загрузку' : 'Скачать обновление'}
+            </button>
+          ) : newer ? (
+            <button className="btn btn-accent sm" onClick={() => run('update:page')}>
+              Страница релиза
+            </button>
+          ) : null}
+          <button className="btn sm" disabled={working || u?.status === 'ready'} onClick={() => act('update:check')}>
+            {u?.status === 'checking' ? <span className="spinner" /> : null} Проверить
+          </button>
+        </div>
+      </Row>
+      {u?.status === 'downloading' && (
+        <div className="update-progress">
+          <div style={{ width: `${Math.round((u.progress || 0) * 100)}%` }} />
+        </div>
+      )}
+      {newer && u?.notes && (
+        <div className="update-notes">
+          <button className="link" onClick={() => setNotes(!notes)}>
+            {notes ? 'Скрыть список изменений' : `Что нового в ${u.latest}`}
+          </button>
+          <Collapse open={notes}>
+            <pre>{u.notes}</pre>
+          </Collapse>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -170,7 +268,7 @@ function ServiceRow() {
         : 'Работает — TUN включается без прав администратора';
   return (
     <Row title="Служба Halo" hint={hint}>
-      <div style={{ display: 'flex', gap: 8 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
         <button className="btn sm" disabled={busy} onClick={() => act('admin:relaunch', 'Запрошен запуск Halo от администратора')}>
           Запустить от администратора
         </button>

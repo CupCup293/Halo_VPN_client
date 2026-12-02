@@ -71,13 +71,14 @@ class Core extends EventEmitter {
 
   async startViaService() {
     // since — чтобы служба не возвращала журнал прошлых запусков; новые строки придут в status.
+    // Служба запускает ядро в своей защищённой папке: передаём текст конфига, а гео-базы она копирует из workDir.
     const st = await this.service.request('start', {
-      configPath: this.configPath,
-      workDir: this.workDir,
+      config: fs.readFileSync(this.configPath, 'utf8'),
+      geoDir: this.workDir,
       ownerPid: process.pid,
       since: Number.MAX_SAFE_INTEGER,
-    });
-    const remote = { since: st.seq, failure: '', timer: null };
+    }, 15000);
+    const remote = { since: st.seq, failure: '', timer: null, configPath: st.configPath };
     this.remote = remote;
     const poll = async () => {
       if (this.remote !== remote) return;
@@ -135,6 +136,12 @@ class Core extends EventEmitter {
 
   async reload() {
     if (!this.running) return;
+    if (this.remote) {
+      // Ядро службы читает конфиг только из своей папки: сначала служба записывает туда новый текст.
+      const st = await this.service.request('config', { config: fs.readFileSync(this.configPath, 'utf8'), geoDir: this.workDir }, 15000);
+      await this.api('PUT', '/configs?force=true', { path: st.configPath || this.remote.configPath });
+      return;
+    }
     await this.api('PUT', '/configs?force=true', { path: this.configPath });
   }
 
@@ -190,6 +197,12 @@ class Core extends EventEmitter {
       }
     } catch {
       /* поток закрыт */
+    }
+    // Поток оборвался сам (перезагрузка конфига, сбой) — переподключаемся, пока ядро работает.
+    if (this.trafficAbort === ctrl && !ctrl.signal.aborted && this.running) {
+      setTimeout(() => {
+        if (this.trafficAbort === ctrl && this.running) this.startTraffic();
+      }, 1000);
     }
   }
 

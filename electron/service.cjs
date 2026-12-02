@@ -6,7 +6,8 @@ const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 
 const SERVICE_NAME = 'HaloService';
-const SERVICE_VERSION = '1';
+// 2 — ядро работает только в защищённой папке службы, конфиг передаётся текстом.
+const SERVICE_VERSION = '2';
 const PIPE = '\\\\.\\pipe\\halo-service';
 
 function run(cmd, args) {

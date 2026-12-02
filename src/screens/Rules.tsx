@@ -86,7 +86,7 @@ export function Rules() {
           {Object.entries(state.categories).map(([id, title]) => {
             const on = !!s.categories[id];
             return (
-              <motion.button key={id} className={`chip big ${on ? 'filled' : ''}`} onClick={() => setCategory(id, !on)} whileTap={{ scale: 0.94 }} layout>
+              <motion.button key={id} className={`chip big ${on ? 'filled' : ''}`} onClick={() => setCategory(id, !on)} whileTap={{ scale: 0.94 }} layout="position">
                 <AnimatePresence initial={false}>
                   {on && (
                     <motion.span initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} className="chip-check">
@@ -142,7 +142,7 @@ export function Rules() {
         <div className="chips wrap">
           <AnimatePresence>
             {state.userSites.map((x) => (
-              <motion.span key={x.domain} className={`chip ${x.action === 'vpn' ? 'blue' : ''}`} initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }} layout>
+              <motion.span key={x.domain} className={`chip ${x.action === 'vpn' ? 'blue' : ''}`} initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }} layout="position">
                 {x.domain} · {x.action === 'vpn' ? 'VPN' : 'напрямую'}
                 <button className="icon-btn" onClick={() => run('sites:set', state.userSites.filter((y) => y.domain !== x.domain))}>
                   <Icon name="x" size={12} />

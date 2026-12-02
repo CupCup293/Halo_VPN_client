@@ -1,5 +1,8 @@
-// Системные вещи Windows: системный прокси, права администратора, список процессов.
+// Системные вещи: системный прокси, права администратора, список процессов (Windows), прокси и автозапуск (Linux).
 const { execFile } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const BYPASS = 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>';
@@ -10,7 +13,58 @@ function run(cmd, args, timeout) {
   });
 }
 
+/**
+ * Linux: прокси GNOME (gsettings) и KDE (kwriteconfig5/6). Окружения без них прокси не поддерживают —
+ * тогда приложения можно направить на 127.0.0.1:<порт> вручную или включить TUN.
+ */
+async function setLinuxProxy(enabled, port) {
+  const tries = [];
+  const gs = (...args) => run('gsettings', ['set', ...args], 5000);
+  if (enabled) {
+    tries.push((async () => {
+      for (const kind of ['http', 'https', 'socks']) {
+        await gs(`org.gnome.system.proxy.${kind}`, 'host', '127.0.0.1');
+        await gs(`org.gnome.system.proxy.${kind}`, 'port', String(port));
+      }
+      await gs('org.gnome.system.proxy', 'ignore-hosts', "['localhost', '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::1']");
+      await gs('org.gnome.system.proxy', 'mode', 'manual');
+    })());
+  } else {
+    tries.push(gs('org.gnome.system.proxy', 'mode', 'none'));
+  }
+  if (/kde/i.test(process.env.XDG_CURRENT_DESKTOP || '')) {
+    const kwrite = (bin) => (key, value) => run(bin, ['--file', 'kioslaverc', '--group', 'Proxy Settings', '--key', key, value], 5000);
+    for (const bin of ['kwriteconfig6', 'kwriteconfig5']) {
+      const w = kwrite(bin);
+      tries.push(enabled
+        ? (async () => {
+            await w('httpProxy', `http://127.0.0.1 ${port}`);
+            await w('httpsProxy', `http://127.0.0.1 ${port}`);
+            await w('socksProxy', `socks://127.0.0.1 ${port}`);
+            await w('ProxyType', '1');
+          })()
+        : w('ProxyType', '0'));
+    }
+  }
+  const results = await Promise.allSettled(tries);
+  if (results.every((r) => r.status === 'rejected')) throw new Error('В этом окружении рабочего стола системный прокси не поддерживается');
+}
+
+/** Автозапуск в Linux: ярлык в ~/.config/autostart (app.setLoginItemSettings в Linux не работает). */
+function setLinuxAutostart(on, command) {
+  const dir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart');
+  const file = path.join(dir, 'halo-vpn.desktop');
+  if (!on) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  const exec = command.map((part) => (/[\s"'\\$`]/.test(part) ? `"${part.replace(/(["\\$`])/g, '\\$1')}"` : part)).join(' ');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=Halo VPN\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`, 'utf8');
+}
+
 async function setSystemProxy(enabled, port) {
+  if (process.platform === 'linux') return setLinuxProxy(enabled, port);
   if (process.platform !== 'win32') return;
   if (enabled) {
     await run('reg', ['add', INET_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', `127.0.0.1:${port}`, '/f']);
@@ -186,4 +240,4 @@ async function currentUplinks() {
   return bestUplinks(await currentAdapters());
 }
 
-module.exports = { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };
+module.exports = { setLinuxAutostart, setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };

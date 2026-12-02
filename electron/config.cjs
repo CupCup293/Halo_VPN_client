@@ -54,6 +54,7 @@ const DEFAULT_SETTINGS = {
   startHidden: false, // запускаться свёрнутым в трей
   updateSubsHours: 12,
   updateViaProxy: false,
+  autoUpdateApp: true, // проверять новые версии Halo на GitHub
 };
 
 const ACTION = { vpn: VPN, direct: 'DIRECT', block: 'REJECT' };
@@ -207,6 +208,8 @@ function buildConfig({ proxies, preferredSubscription, settings, appRules = [], 
     'mixed-port': s.mixedPort,
     'allow-lan': s.allowLan,
     'bind-address': s.allowLan ? '*' : '127.0.0.1',
+    // «Разрешить LAN» — только для локальных сетей: прокси без пароля не должен открыться в интернет.
+    ...(s.allowLan ? { 'lan-allowed-ips': ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', '::1/128', 'fc00::/7', 'fe80::/10'] } : {}),
     mode: 'rule',
     'log-level': 'info',
     ipv6: false,
@@ -216,7 +219,8 @@ function buildConfig({ proxies, preferredSubscription, settings, appRules = [], 
     'external-controller': `127.0.0.1:${controller.port}`,
     secret: controller.secret,
     'geodata-mode': true,
-    'geo-auto-update': s.autoUpdateLists,
+    // Базы обновляет сам Halo (electron/geo-update.cjs): через VPN и с запасными зеркалами.
+    'geo-auto-update': false,
     'geo-update-interval': 24,
     'geox-url': GEOX,
     profile: { 'store-selected': true, 'store-fake-ip': true },

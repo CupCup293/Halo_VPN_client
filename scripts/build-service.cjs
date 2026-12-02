@@ -14,7 +14,11 @@ if (process.platform !== 'win32' || !fs.existsSync(csc)) {
   console.warn('build-service: csc.exe не найден, служба не пересобрана');
   process.exit(0);
 }
-if (fs.existsSync(out) && fs.statSync(out).mtimeMs >= fs.statSync(src).mtimeMs) process.exit(0);
+// Пересобираем, если изменился исходник. Сравниваем хэш, а не время: после git clone время файлов произвольное.
+const stamp = `${out}.src-sha256`;
+const srcHash = require('node:crypto').createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+const built = fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8').trim() : '';
+if (fs.existsSync(out) && built === srcHash && !process.argv.includes('--force')) process.exit(0);
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
 execFileSync(
@@ -33,4 +37,5 @@ execFileSync(
   ],
   { stdio: 'inherit' },
 );
+fs.writeFileSync(stamp, `${srcHash}\n`);
 console.log(`build-service: ${path.relative(root, out)}`);

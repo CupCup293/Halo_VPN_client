@@ -7,7 +7,7 @@ const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { setLinuxAutostart, setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
@@ -16,10 +16,16 @@ const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, 
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
 const { circlePng } = require('./icon.cjs');
+const { Updater, repoFromPackage } = require('./updater.cjs');
+const validate = require('./validate.cjs');
+const geodata = require('./geodata.cjs');
+const { updateGeo, filterNameserverPolicy } = require('./geo-update.cjs');
+const pkg = require('../package.json');
 
 const isDev = !!process.env.VITE_DEV;
 const APP_NAME = 'Halo VPN';
 const DELAY_TIMEOUT = 5000;
+const UPDATE_CHECK_INTERVAL = 6 * 3600e3;
 
 const handoffPid = Number(process.argv.find((arg) => /^--halo-relaunch-from=\d+$/.test(arg))?.split('=')[1]);
 
@@ -36,6 +42,10 @@ let tray = null;
 let store;
 let core;
 let service;
+let updater;
+let lifecycle = Promise.resolve();
+let geoState = { updating: false, error: null };
+let geoRun = null;
 let serviceInfo = { installed: false, running: false, outdated: false };
 let connected = false;
 let connectedAt = 0;
@@ -66,7 +76,9 @@ const pendingAppConnections = new Set();
 const notified = new Map();
 
 const resource = (...p) => (app.isPackaged ? path.join(process.resourcesPath, ...p) : path.join(__dirname, '..', 'resources', ...p));
-const coreBin = () => resource('core', 'mihomo.exe');
+// Offline-установщик несёт списки блокировок внутри; обычный скачивает их при первом подключении.
+const bundledGeo = () => require('node:fs').existsSync(resource('geo', 'GeoSite.dat'));
+const coreBin = () => resource('core', process.platform === 'win32' ? 'mihomo.exe' : 'mihomo');
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -81,12 +93,17 @@ function publicState() {
       nodes: proxies.map((x) => ({ name: x.name, type: x.type, server: x.server, network: x.network, reality: !!x['reality-opts'], sourceProfile: x.sourceProfile })),
     })),
     activeProfileId: d.activeProfileId,
+    selectedNode: selectedNodeFor(store.activeProfile),
     settings: d.settings,
     appRules: d.appRules,
     userSites: d.userSites,
     categories: Object.fromEntries(Object.entries(CATEGORIES).map(([id, c]) => [id, c.title])),
     connected,
     connectedAt,
+    version: app.getVersion(),
+    platform: process.platform,
+    update: updater?.state || null,
+    geo: { updatedAt: store.data.geoUpdatedAt || null, updating: geoState.updating, error: geoState.error, bundled: bundledGeo() },
     coreVersion: 'mihomo 1.19',
     service: serviceInfo,
     conflicts,
@@ -104,6 +121,32 @@ function publicState() {
   };
 }
 
+/** Сервер, выбранный для активной подписки (можно выбрать и до подключения). null — «Авто · лучший». */
+function selectedNodeFor(profile) {
+  const pick = store.data.selectedNode;
+  if (!profile || !pick || pick.profileId !== profile.id) return null;
+  return pick.name === AUTO || profile.proxies.some((p) => p.name === pick.name) ? pick.name : null;
+}
+
+async function applySelectedNode() {
+  const name = selectedNodeFor(store.activeProfile);
+  if (!name || !core.running) return;
+  await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
+  currentNode = name;
+}
+
+async function selectNode(name) {
+  const profile = store.activeProfile;
+  if (!profile) throw new Error('Сначала добавьте подписку');
+  if (name !== AUTO && !profile.proxies.some((p) => p.name === name)) throw new Error('Сервер не найден в подписке');
+  if (core.running) await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
+  store.data.selectedNode = { profileId: profile.id, name };
+  store.save();
+  currentNode = core.running ? name : null;
+  broadcast();
+  if (core.running && name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
+}
+
 function broadcast() {
   send('state', publicState());
   updateTray();
@@ -113,7 +156,7 @@ function currentConfig() {
   const profile = store.activeProfile;
   const appRules = store.data.appRules;
   const context = routingContext();
-  return buildConfig({
+  return withAvailableGeo(buildConfig({
       proxies: profile ? profile.proxies : [],
       preferredSubscription: profile?.id === MERGED ? preferredSubscription : null,
       settings: store.data.settings,
@@ -129,7 +172,81 @@ function currentConfig() {
       uplinks,
       adapters,
       probePorts,
-  });
+  }));
+}
+
+/**
+ * Гео-базы: если их нет или они чужие — подкладываем вшитые в программу. Правила с категориями,
+ * которых нет в базе, убираем: иначе ядро откажется загружать конфиг целиком и VPN не включится.
+ */
+function prepareGeo() {
+  try {
+    geodata.restoreBackup(core.workDir, resource('geo'));
+  } catch {
+    /* нет доступа к папке — сработает фильтр правил */
+  }
+}
+
+function geoReady() {
+  const geo = geodata.available(core.workDir);
+  return ['geoip', 'geosite'].every((kind) => geo[kind] && geodata.REQUIRED[kind].every((code) => geo[kind].has(code)));
+}
+
+/** Перед запуском ядра базы должны быть на месте: вшитые (Offline-версия) или скачанные Halo. */
+async function ensureGeo() {
+  prepareGeo();
+  if (geoReady()) return;
+  try {
+    await refreshGeo();
+  } catch (error) {
+    throw new Error(`Не удалось скачать списки блокировок: ${error.message}. Проверьте интернет или установите Halo-Setup-Offline — в нём списки уже внутри`);
+  }
+}
+
+function withAvailableGeo(cfg) {
+  const geo = geodata.available(core.workDir);
+  cfg.rules = geodata.filterRules(cfg.rules, geo).rules;
+  cfg.dns['nameserver-policy'] = filterNameserverPolicy(cfg.dns['nameserver-policy'], geo.geosite);
+  return cfg;
+}
+
+/** fetch через VPN при подключении, иначе с системными настройками прокси. */
+async function networkFetch() {
+  const ses = session.fromPartition('halo-update');
+  if (connected) await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
+  else await ses.setProxy({ mode: 'system' });
+  return (url, options) => ses.fetch(url, options);
+}
+
+/** Обновляет списки блокировок; при подключённом VPN перезагружает конфиг ядра. */
+function refreshGeo() {
+  if (geoRun) return geoRun;
+  geoState = { updating: true, error: null };
+  broadcast();
+  geoRun = (async () => {
+    try {
+      const { updated } = await updateGeo(core.workDir, await networkFetch());
+      store.data.geoUpdatedAt = Date.now();
+      store.save();
+      if (updated.length && core.running) await applyConfig();
+      geoState = { updating: false, error: null };
+      return { updated };
+    } catch (error) {
+      geoState = { updating: false, error: error.message };
+      throw error;
+    }
+  })().finally(() => { geoRun = null; broadcast(); });
+  return geoRun;
+}
+
+let geoAttemptAt = 0;
+function scheduledGeoUpdate() {
+  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP) return;
+  if (Date.now() - (store.data.geoUpdatedAt || 0) < 23 * 3600e3) return;
+  // После неудачи не перекачиваем ~100 МБ каждый час: повтор не чаще раза в 3 часа.
+  if (Date.now() - geoAttemptAt < 3 * 3600e3) return;
+  geoAttemptAt = Date.now();
+  refreshGeo().catch(() => { /* ошибка видна в настройках, работает прежняя или вшитая база */ });
 }
 
 function channelIdentity(key) {
@@ -196,6 +313,7 @@ function currentConfigYaml() {
 }
 
 async function applyConfig() {
+  prepareGeo();
   const next = currentConfig();
   core.writeConfig(toYaml(next));
   if (core.running) await core.reload();
@@ -344,7 +462,9 @@ async function canTun() {
 }
 
 function needAdminError() {
-  const err = new Error('Для TUN-режима установите службу Halo (Настройки → Сеть) или запустите Halo от администратора');
+  const err = new Error(process.platform === 'win32'
+    ? 'Для TUN-режима установите службу Halo (Настройки → Сеть) или запустите Halo от администратора'
+    : 'Для TUN-режима запустите Halo от root или выдайте ядру право: sudo setcap cap_net_admin,cap_net_bind_service+ep <путь к mihomo>');
   err.code = 'NEED_ADMIN';
   return err;
 }
@@ -355,39 +475,76 @@ async function refreshService() {
   return serviceInfo;
 }
 
-async function connect() {
+/**
+ * Подключение и отключение идут строго по очереди: кнопка в окне, меню трея, автоподключение
+ * и смена настроек могут сработать одновременно, и без очереди ядро запускалось бы дважды.
+ */
+function serial(task) {
+  const result = lifecycle.then(task);
+  lifecycle = result.catch(() => {});
+  return result;
+}
+
+function connect() {
+  return serial(connectNow);
+}
+
+function disconnect() {
+  return serial(disconnectNow);
+}
+
+async function connectNow() {
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
   if (s.tun && !(await canTun())) throw needAdminError();
+  await ensureGeo();
   await assignProbePorts();
   await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
   await applyConfig();
   await core.start();
-  if (s.systemProxy) {
-    await setSystemProxy(true, s.mixedPort);
-    proxySetByUs = true;
+  try {
+    if (s.systemProxy) {
+      proxySetByUs = true;
+      await setSystemProxy(true, s.mixedPort);
+    }
+  } catch (error) {
+    // Ядро уже запущено, а прокси не включился: не оставляем полуподключённое состояние.
+    await setSystemProxy(false).catch(() => {});
+    proxySetByUs = false;
+    await core.stop().catch(() => {});
+    throw new Error(`Не удалось включить системный прокси: ${error.message}`);
   }
+  // Сервер, выбранный до подключения.
+  await applySelectedNode().catch(() => {});
   connected = true;
   connectedAt = Date.now();
   broadcast();
   if (store.activeProfile?.id === MERGED) scanSubscriptions().catch(() => {});
 }
 
-async function disconnect() {
+/** Сбрасывает всё, что относится к текущему подключению. */
+function resetSession() {
+  activeObservations.clear();
+  trafficBaseline.clear();
+  if (trafficDirty) {
+    try { store.save(); trafficDirty = false; } catch { /* сохраним позже */ }
+  }
+  health = {};
+  vpnExit = null;
+  currentNode = null;
+  connected = false;
+  connectedAt = 0;
+}
+
+async function disconnectNow() {
   if (proxySetByUs) {
     await setSystemProxy(false).catch(() => {});
     proxySetByUs = false;
   }
   await core.stop();
-  activeObservations.clear();
-  trafficBaseline.clear();
-  if (trafficDirty) { store.save(); trafficDirty = false; }
-  health = {};
-  vpnExit = null;
-  connected = false;
-  connectedAt = 0;
+  resetSession();
   broadcast();
 }
 
@@ -421,11 +578,14 @@ async function subFetch(url) {
   return fetchSubscription(url);
 }
 
-async function addProfile(url, name) {
+async function addProfile(input, name) {
+  const url = validate.subscriptionUrl(input);
+  if (!url) throw new Error('Введите ссылку на подписку, которая начинается с https://');
+  if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
   const data = await subFetch(url);
   const profile = {
     id: crypto.randomUUID(),
-    name: name || data.title || new URL(url).hostname.replace(/^(sub|www)\./, ''),
+    name: String(name || data.title || new URL(url).hostname.replace(/^(sub|www)\./, '')).trim().slice(0, 60),
     url,
     format: data.format,
     proxies: data.proxies,
@@ -441,6 +601,20 @@ async function addProfile(url, name) {
   return profile.id;
 }
 
+/** Выбор подписки — и до подключения, и во время него (тогда конфиг ядра перезагружается). */
+async function selectProfile(id) {
+  if (id !== MERGED && !store.data.profiles.some((item) => item.id === id)) throw new Error('Подписка не найдена');
+  if (id === MERGED && store.data.profiles.length < 2) throw new Error('Добавьте хотя бы две подписки');
+  if (store.data.activeProfileId === id) return;
+  store.data.activeProfileId = id;
+  store.save();
+  currentNode = null;
+  await applyConfig().catch(() => {});
+  await applySelectedNode().catch(() => {});
+  broadcast();
+  if (connected && id === MERGED) scanSubscriptions().catch(() => {});
+}
+
 async function updateProfile(id) {
   const p = store.data.profiles.find((x) => x.id === id);
   if (!p) return;
@@ -452,10 +626,24 @@ async function updateProfile(id) {
 }
 
 async function autoUpdateProfiles() {
-  const hours = store.data.settings.updateSubsHours || 12;
+  const hours = store.data.settings.updateSubsHours;
+  if (!hours) return; // автообновление выключено (0)
   for (const p of store.data.profiles) {
     if (Date.now() - (p.updatedAt || 0) > hours * 3600e3) await updateProfile(p.id).catch(() => {});
   }
+}
+
+/** Обновляет все подписки; одна недоступная не мешает обновить остальные. */
+async function updateAllProfiles() {
+  const failed = [];
+  for (const p of [...store.data.profiles]) {
+    try {
+      await updateProfile(p.id);
+    } catch (error) {
+      failed.push(`«${p.name}»: ${error.message}`);
+    }
+  }
+  if (failed.length) throw new Error(`Не все подписки обновлены. ${failed.join('; ')}`);
 }
 
 // ---------- Проверки ----------
@@ -505,10 +693,15 @@ async function speedTest() {
   const ses = probeSession();
   await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
   const t0 = Date.now();
-  const res = await ses.fetch('https://speed.cloudflare.com/__down?bytes=20000000', { cache: 'no-store' });
-  const buf = await res.arrayBuffer();
-  const sec = (Date.now() - t0) / 1000;
-  return { mbps: Math.round(((buf.byteLength * 8) / sec / 1e6) * 10) / 10 };
+  try {
+    const res = await ses.fetch('https://speed.cloudflare.com/__down?bytes=20000000', { cache: 'no-store', signal: AbortSignal.timeout(60000) });
+    if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
+    const buf = await res.arrayBuffer();
+    const sec = (Date.now() - t0) / 1000;
+    return { mbps: Math.round(((buf.byteLength * 8) / sec / 1e6) * 10) / 10 };
+  } catch (error) {
+    throw new Error(`Тест скорости не удался: ${error.name === 'TimeoutError' ? 'нет ответа за 60 с' : error.message}`);
+  }
 }
 
 async function probe() {
@@ -608,11 +801,23 @@ async function handleDeepLink(argv) {
   if (!link) return;
   try {
     const u = new URL(link);
-    const sub = u.searchParams.get('url');
+    const sub = validate.subscriptionUrl(u.searchParams.get('url'));
     if (!sub) return;
-    if (store.data.profiles.some((p) => p.url === sub)) return showWindow();
-    await addProfile(sub, u.searchParams.get('name') || undefined);
     showWindow();
+    if (store.data.profiles.some((p) => p.url === sub)) return;
+    // Ссылку halo:// может открыть любой сайт, поэтому подписку добавляем только с согласия пользователя.
+    const name = (u.searchParams.get('name') || '').trim().slice(0, 60);
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question',
+      buttons: ['Добавить', 'Отмена'],
+      defaultId: 0,
+      cancelId: 1,
+      title: APP_NAME,
+      message: 'Добавить подписку?',
+      detail: `${name ? `${name}\n` : ''}${new URL(sub).host}\n\nДобавляйте только подписки от провайдера, которому доверяете.`,
+    });
+    if (response !== 0) return;
+    await addProfile(sub, name || undefined);
     notify(APP_NAME, 'Подписка добавлена');
   } catch (e) {
     send('error', { message: e.message });
@@ -639,6 +844,15 @@ function createWindow() {
     // Без подписки окно всё же показываем — иначе новый пользователь не увидит программу.
     if (!store.data.settings.startHidden || !store.activeProfile || process.env.HALO_SNAP) win.show();
     if (process.env.HALO_SNAP) snapshots(process.env.HALO_SNAP);
+  });
+  // Окно показывает только интерфейс Halo: внешние ссылки — в браузере, новых окон и переходов нет.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    const safe = validate.externalUrl(url);
+    if (safe) shell.openExternal(safe);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== win.webContents.getURL()) event.preventDefault();
   });
   // В Electron нет контекстного меню по умолчанию — без него «Вставить» мышкой не работает.
   win.webContents.on('context-menu', (_e, p) => {
@@ -703,32 +917,46 @@ function updateTray() {
       { type: 'separator' },
       {
         label: 'Сервер',
-        enabled: connected && !!store.activeProfile,
+        enabled: !!store.activeProfile,
         submenu: [AUTO, ...(store.activeProfile?.proxies || []).slice(0, 20).map((p) => p.name)].map((name) => ({
           label: name,
           type: 'radio',
-          checked: name === (currentNode || AUTO),
-          click: () =>
-            core
-              .api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name })
-              .then(() => {
-                currentNode = name;
-                broadcast();
-              })
-              .catch(() => {}),
+          checked: name === (currentNode || selectedNodeFor(store.activeProfile) || AUTO),
+          click: () => selectNode(name).catch((e) => notify(APP_NAME, e.message)),
+        })),
+      },
+      {
+        label: 'Подписка',
+        enabled: store.data.profiles.length > 1,
+        submenu: [...store.data.profiles, ...(store.data.profiles.length > 1 ? [{ id: MERGED, name: 'Все подписки' }] : [])].map((p) => ({
+          label: p.name,
+          type: 'radio',
+          checked: p.id === store.data.activeProfileId,
+          click: () => selectProfile(p.id).catch((e) => notify(APP_NAME, e.message)),
         })),
       },
       { type: 'separator' },
       { label: 'Системный прокси', type: 'checkbox', checked: s.systemProxy, click: (i) => setSettings({ systemProxy: i.checked }) },
       { label: 'TUN-режим', type: 'checkbox', checked: s.tun, click: (i) => setSettings({ tun: i.checked }) },
       { type: 'separator' },
+      ...updateTrayItems(),
       { label: 'Открыть Halo', click: showWindow },
       { label: 'Выход', click: () => app.quit() },
     ]),
   );
 }
 
-async function setSettings(partial) {
+function updateTrayItems() {
+  const u = updater?.state;
+  if (u?.status === 'ready' && u.canInstall) return [{ label: `Установить обновление ${u.latest}`, click: () => installUpdate().catch((e) => notify(APP_NAME, e.message)) }];
+  if (u?.status === 'available') {
+    return [{ label: `Доступна версия ${u.latest}`, click: () => (u.canInstall ? updater.download().catch((e) => notify(APP_NAME, e.message)) : openUpdatePage()) }];
+  }
+  return [];
+}
+
+async function setSettings(input) {
+  const partial = validate.settingsPatch(input, Object.keys(CATEGORIES));
   const before = store.data.settings;
   const next = { ...before, ...partial, categories: { ...before.categories, ...(partial.categories || {}) } };
   if (partial.tun && !before.tun && connected && !core.viaService && !(await isAdmin())) {
@@ -753,9 +981,12 @@ async function setSettings(partial) {
     }
     await applyConfig().catch((e) => send('error', { message: e.message }));
   } else {
+    prepareGeo();
     core.writeConfig(currentConfigYaml());
   }
   if (partial.launchAtLogin !== undefined) syncLoginItem(next.launchAtLogin);
+  if (partial.autoUpdateApp === true && !before.autoUpdateApp) updater.check().catch(() => {});
+  if (partial.autoUpdateLists === true && !before.autoUpdateLists) scheduledGeoUpdate();
   broadcast();
   return publicState();
 }
@@ -764,6 +995,11 @@ async function setSettings(partial) {
 function syncLoginItem(on) {
   if (process.env.HALO_SNAP) return;
   const args = app.isPackaged ? [] : [path.resolve(__dirname, '..')];
+  if (process.platform === 'linux') {
+    // В AppImage process.execPath указывает во временную точку монтирования — запускаем сам файл .AppImage.
+    try { setLinuxAutostart(!!on, [process.env.APPIMAGE || process.execPath, ...args]); } catch { /* нет доступа к ~/.config */ }
+    return;
+  }
   app.setLoginItemSettings({ openAtLogin: !!on, path: process.execPath, args });
 }
 
@@ -934,29 +1170,22 @@ function registerIpc() {
   handle('vpn:disconnect', disconnect);
   handle('settings:set', setSettings);
   handle('profile:add', (url, name) => addProfile(url, name));
-  handle('profile:update', (id) => updateProfile(id));
-  handle('profile:updateAll', async () => {
-    for (const p of store.data.profiles) await updateProfile(p.id);
-  });
+  handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : updateProfile(id)));
+  handle('profile:updateAll', updateAllProfiles);
   handle('profile:scan', scanSubscriptions);
   handle('profile:remove', async (id) => {
+    if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
     store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
-    if (store.data.activeProfileId === id || !store.data.profiles.length) store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    if (store.data.activeProfileId === id || (store.data.activeProfileId === MERGED && store.data.profiles.length < 2)) {
+      store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    }
     delete subscriptionScores[id];
     if (preferredSubscription === id) preferredSubscription = null;
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
   });
-  handle('profile:select', async (id) => {
-    if (id !== MERGED && !store.data.profiles.some((item) => item.id === id)) throw new Error('Подписка не найдена');
-    if (!store.data.profiles.length) throw new Error('Добавьте хотя бы одну подписку');
-    store.data.activeProfileId = id;
-    store.save();
-    await applyConfig().catch(() => {});
-    broadcast();
-    if (connected && id === MERGED) scanSubscriptions().catch(() => {});
-  });
+  handle('profile:select', selectProfile);
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
   handle('routing:preview', (id) => {
@@ -1080,8 +1309,9 @@ function registerIpc() {
   handle('apps:firewall:set', async (process, enable) => {
     const rule = store.data.appRules.find((item) => item.process === process);
     if (!rule?.path) throw new Error('Добавьте приложение выбором файла .exe');
-    if (enable && !store.data.settings.systemProxy) throw new Error('Для этого режима включите системный прокси Halo');
-    return configureFirewall(rule.path, enable === true);
+    // Включать блокировку больше нельзя (функция убрана из интерфейса), только снять оставшуюся от прежних версий.
+    if (enable) throw new Error('Системная блокировка больше не поддерживается');
+    return configureFirewall(rule.path, false);
   });
   handle('apps:preview-rule', previewRule);
   handle('apps:primary', async (process) => {
@@ -1143,7 +1373,7 @@ function registerIpc() {
     return true;
   });
   handle('sites:set', async (sites) => {
-    store.data.userSites = sites;
+    store.data.userSites = validate.userSites(sites);
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
@@ -1178,12 +1408,7 @@ function registerIpc() {
     currentNode = proxies[VPN]?.now || null;
     return { now: proxies[VPN]?.now, auto: proxies[AUTO]?.now, all: proxies };
   });
-  handle('proxy:select', async (name) => {
-    await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
-    currentNode = name;
-    broadcast();
-    if (name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
-  });
+  handle('proxy:select', (name) => selectNode(String(name)));
   handle('proxy:testAll', testAllDelays);
   handle('proxy:test', async (name) => {
     if (!core.running) throw new Error('Подключитесь, чтобы проверить задержку');
@@ -1220,12 +1445,16 @@ function registerIpc() {
     }
   });
   handle('connections:get', readConnections);
-  handle('connections:close', async (id) => core.api('DELETE', id ? `/connections/${id}` : '/connections'));
+  handle('connections:close', async (id) => {
+    if (!core.running) return null;
+    return core.api('DELETE', id ? `/connections/${encodeURIComponent(String(id))}` : '/connections');
+  });
   handle('check:services', checkServices);
   handle('check:speed', speedTest);
   handle('core:logs', () => core.logs);
   handle('core:api-rules', () => core.api('GET', '/rules'));
   handle('admin:relaunch', async () => {
+    if (process.platform !== 'win32') throw new Error('В Linux запустите Halo через sudo или выдайте ядру право CAP_NET_ADMIN');
     if (await isAdmin()) return;
     const args = [...(isDev ? [`"${path.join(__dirname, '..')}"`] : []), `--halo-relaunch-from=${process.pid}`];
     if (connected) args.push('--halo-reconnect');
@@ -1236,6 +1465,7 @@ function registerIpc() {
   });
   handle('service:info', refreshService);
   handle('service:install', async () => {
+    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
     const wasConnected = connected;
     if (wasConnected && core.viaService) await disconnect();
     try {
@@ -1267,12 +1497,75 @@ function registerIpc() {
       await refreshService();
     }
   });
-  handle('open:external', (url) => shell.openExternal(url));
+  handle('open:external', (url) => {
+    const safe = validate.externalUrl(url);
+    if (!safe) throw new Error('Эту ссылку нельзя открыть');
+    return shell.openExternal(safe);
+  });
+  handle('update:check', () => updater.check());
+  handle('geo:update', refreshGeo);
+  handle('update:download', () => updater.download());
+  handle('update:install', installUpdate);
+  handle('update:page', openUpdatePage);
   handle('clipboard:read', () => clipboard.readText());
   handle('clipboard:write', (text) => clipboard.writeText(String(text)));
   handle('win:minimize', () => win.minimize());
   handle('win:maximize', () => (win.isMaximized() ? win.unmaximize() : win.maximize()));
   handle('win:close', () => win.hide());
+}
+
+// ---------- Обновление Halo ----------
+
+function createUpdater() {
+  updater = new Updater({
+    currentVersion: app.getVersion(),
+    repo: repoFromPackage(pkg),
+    downloadDir: path.join(app.getPath('userData'), 'updates'),
+    getFetch: networkFetch,
+    canInstall: app.isPackaged && process.platform === 'win32',
+    offline: bundledGeo(),
+  });
+  let lastStatus = updater.state.status;
+  updater.on('state', (state) => {
+    if (state.status === lastStatus) {
+      send('update', state); // прогресс загрузки — без пересылки всего состояния
+      return;
+    }
+    lastStatus = state.status;
+    if (state.status === 'available' && store.data.updateNotified !== state.latest) {
+      store.data.updateNotified = state.latest;
+      store.save();
+      notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`);
+    }
+    if (state.status === 'ready') notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`);
+    broadcast();
+  });
+  updater.cleanup();
+}
+
+function scheduledUpdateCheck() {
+  if (!store.data.settings.autoUpdateApp || process.env.HALO_SNAP) return;
+  updater.check().catch(() => { /* ошибка видна в настройках */ });
+}
+
+function openUpdatePage() {
+  const page = validate.externalUrl(updater.state.page) || (updater.repo ? `https://github.com/${updater.repo}/releases/latest` : null);
+  if (!page) throw new Error('Страница релизов не указана');
+  return shell.openExternal(page);
+}
+
+/** Отключает VPN (чтобы не остался системный прокси), запускает тихую установку и закрывает Halo. */
+async function installUpdate() {
+  if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
+  if (connected || proxySetByUs) await disconnect().catch(() => {});
+  quitting = true;
+  try {
+    updater.launchInstaller();
+  } catch (error) {
+    quitting = false;
+    throw error;
+  }
+  app.quit();
 }
 
 app.on('second-instance', (_e, argv) => {
@@ -1290,6 +1583,9 @@ app.whenReady().then(async () => {
     return;
   }
   store = new Store(app.getPath('userData'));
+  if (store.recovered) {
+    setTimeout(() => notify(APP_NAME, `Файл настроек был повреждён и сброшен. Копия сохранена: ${store.recovered}`), 3000);
+  }
   service = new ServiceClient({
     exePath: resource('service', 'halo-service.exe'),
     corePath: coreBin(),
@@ -1300,13 +1596,14 @@ app.whenReady().then(async () => {
   core.on('log', (l) => send('log', l));
   core.on('exit', ({ reason }) => {
     if (connected) {
-      connected = false;
       if (proxySetByUs) setSystemProxy(false).catch(() => {});
       proxySetByUs = false;
+      resetSession();
       send('error', { message: reason ? `Ядро остановилось: ${reason}` : 'Ядро остановилось' });
       broadcast();
     }
   });
+  createUpdater();
 
   registerIpc();
   createWindow();
@@ -1320,8 +1617,13 @@ app.whenReady().then(async () => {
     .then(() => process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
   autoUpdateProfiles().then(checkSubscriptionAlerts);
   setInterval(() => autoUpdateProfiles().then(checkSubscriptionAlerts), 3600e3);
-  refreshConflicts();
+  refreshConflicts().catch(() => {});
   setInterval(() => refreshConflicts().catch(() => {}), 30000);
+  setTimeout(scheduledUpdateCheck, 20000);
+  // Списки блокировок: первая проверка через минуту (после автоподключения — уже через VPN), затем раз в час.
+  setTimeout(scheduledGeoUpdate, 60000);
+  setInterval(scheduledGeoUpdate, 3600e3);
+  setInterval(scheduledUpdateCheck, UPDATE_CHECK_INTERVAL);
   // Другой клиент может перебить системный прокси — возвращаем его, пока подключены.
   setInterval(() => guardProxy().catch(() => {}), 4000);
   setInterval(() => {
@@ -1349,11 +1651,13 @@ app.whenReady().then(async () => {
     try { await readConnections(); } catch { /* ядро может переподключаться */ }
     finally { observing = false; }
   }, 1000);
+  // Статистика трафика: файл состояния целиком (со всеми подписками) пишем не чаще раза в 5 минут;
+  // при отключении и выходе она сохраняется сразу.
   setInterval(() => {
     if (trafficDirty) {
       try { store.save(); trafficDirty = false; } catch { /* повторим на следующем интервале */ }
     }
-  }, 30000);
+  }, 300000);
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');
@@ -1365,7 +1669,9 @@ app.on('before-quit', (e) => {
   quitting = true;
   if (connected || proxySetByUs) {
     e.preventDefault();
-    disconnect().finally(() => app.quit());
+    // Не даём зависшему ядру или службе держать Halo открытым бесконечно.
+    const timeout = new Promise((resolve) => setTimeout(resolve, 8000));
+    Promise.race([disconnect().catch(() => {}), timeout]).finally(() => app.quit());
   }
 });
 

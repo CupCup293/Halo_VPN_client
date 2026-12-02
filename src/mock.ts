@@ -24,7 +24,28 @@ export function installMock() {
         usage: { upload: 4e9, download: 58.4e9, total: 200e9, expire: Date.now() + 28 * 864e5 },
         updatedAt: Date.now() - 5 * 60e3,
       },
+      {
+        id: 'p2',
+        name: 'Резерв',
+        url: 'https://example.org/sub',
+        format: 'Base64',
+        nodes: nodes.slice(4).map(([name, type, reality]) => ({ name, type, server: '45.76.12.35', reality })),
+        usage: { upload: 1e9, download: 9e9, total: 100e9, expire: Date.now() + 60 * 864e5 },
+        updatedAt: Date.now() - 50 * 60e3,
+      },
+      {
+        id: 'halo-all-subscriptions',
+        name: 'Все подписки',
+        url: '',
+        merged: true,
+        sources: 2,
+        format: 'Объединено подписок: 2',
+        nodes: [...nodes, ...nodes.slice(4)].map(([name, type, reality]) => ({ name, type, server: '45.76.12.34', reality })),
+        usage: { upload: 5e9, download: 67.4e9, total: 300e9, expire: Date.now() + 60 * 864e5 },
+        updatedAt: Date.now() - 5 * 60e3,
+      },
     ],
+    subscriptionPool: { id: 'halo-all-subscriptions', scanning: false, selected: 'p1', scores: [{ id: 'p1', name: 'Основная', working: 7, total: 8, median: 52 }] },
     activeProfileId: 'p1',
     settings: {
       mode: 'blocked',
@@ -43,6 +64,7 @@ export function installMock() {
       startHidden: true,
       updateSubsHours: 12,
       updateViaProxy: false,
+      autoUpdateApp: true,
     },
     appRules: [
       { process: 'Discord.exe', name: 'Discord', action: 'vpn' },
@@ -55,6 +77,8 @@ export function installMock() {
     connected: true,
     connectedAt: Date.now() - 8077e3,
     coreVersion: 'mihomo 1.19',
+    version: '1.6.0',
+    update: { status: 'available', current: '1.6.0', latest: '1.7.0', canInstall: true, notes: '— Демо-релиз\n— Исправления', checkedAt: Date.now() },
     conflicts: [],
     service: { installed: false, running: false, outdated: false },
   };
@@ -88,6 +112,31 @@ export function installMock() {
         case 'service:install':
           await new Promise((r) => setTimeout(r, 900));
           set({ service: { installed: true, running: true, outdated: false } });
+          return undefined as T;
+        case 'profile:select':
+          set({ activeProfileId: args[0] as string, selectedNode: null });
+          return undefined as T;
+        case 'proxy:select':
+          set({ selectedNode: args[0] as string });
+          return undefined as T;
+        case 'update:check':
+          await new Promise((r) => setTimeout(r, 600));
+          set({ update: { ...state.update!, status: 'available', checkedAt: Date.now() } });
+          return state.update as T;
+        case 'update:download':
+          for (let i = 1; i <= 10; i++) {
+            await new Promise((r) => setTimeout(r, 150));
+            emit('update', (state = { ...state, update: { ...state.update!, status: 'downloading', progress: i / 10 } }).update);
+          }
+          set({ update: { ...state.update!, status: 'ready', progress: 1 } });
+          return state.update as T;
+        case 'geo:update':
+          set({ geo: { updatedAt: null, updating: true, error: null } });
+          await new Promise((r) => setTimeout(r, 1200));
+          set({ geo: { updatedAt: Date.now(), updating: false, error: null } });
+          return undefined as T;
+        case 'update:install':
+        case 'update:page':
           return undefined as T;
         case 'service:uninstall':
           set({ service: { installed: false, running: false, outdated: false } });
@@ -180,5 +229,6 @@ export function installMock() {
     onError: on('error'),
     onLog: on('log'),
     onDelay: on('delay'),
+    onUpdate: on('update'),
   } as Window['halo'];
 }

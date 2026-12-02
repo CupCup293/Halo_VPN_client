@@ -93,7 +93,6 @@ export function Home() {
   }
 
   async function select(name: string) {
-    if (!state?.connected) return toast('Подключитесь, чтобы сменить сервер');
     await run('proxy:select', name);
     refreshProxies();
   }
@@ -138,10 +137,26 @@ export function Home() {
                     <span className="hero-node-name">{currentNode ? cleanName(currentNode) : 'Авто · лучший'}</span>
                     {currentNode && delays[currentNode] ? <span className={`mono ${delayClass(delays[currentNode])}`}>{delays[currentNode]} мс</span> : null}
                   </div>
-                  <p className="muted">{node ? protocolLabel(node) : `${profile.nodes.length} узлов в подписке`} · «{profile.name}»</p>
-                  <button className="btn" onClick={() => go('servers')}>
-                    Сменить сервер ▾
-                  </button>
+                  <p className="muted">{node ? protocolLabel(node) : `${profile.nodes.length} узлов в подписке`}</p>
+                  <div className="hero-actions">
+                    {state.profiles.length > 1 ? (
+                      <label className="select-btn" title="Подписка">
+                        <select value={state.activeProfileId ?? ''} onChange={(e) => run('profile:select', e.target.value)}>
+                          {state.profiles.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                        <span>{profile.name}</span> ▾
+                      </label>
+                    ) : (
+                      <span className="muted">«{profile.name}»</span>
+                    )}
+                    <button className="btn" onClick={() => go('servers')}>
+                      Сменить сервер ▾
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>

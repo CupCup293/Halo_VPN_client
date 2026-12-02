@@ -1,0 +1,127 @@
+// «Все подписки», обновление гео-баз и стабильность ядра: многократный запуск, перезагрузка конфига и остановка.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { mergedSubscription, MERGED } = require('../electron/subscription-pool.cjs');
+const { updateGeo, filterNameserverPolicy, GEO_MIRRORS } = require('../electron/geo-update.cjs');
+const geodata = require('../electron/geodata.cjs');
+const { buildConfig, toYaml } = require('../electron/config.cjs');
+const { Core } = require('../electron/core.cjs');
+
+/** Минимальный .dat: repeated Entry { string code = 1 } — ровно то, что читает geodata.readCodes. */
+function fakeDat(codes) {
+  const parts = codes.map((code) => {
+    const name = Buffer.from(code);
+    const entry = Buffer.concat([Buffer.from([0x0a, name.length]), name]);
+    return Buffer.concat([Buffer.from([0x0a, entry.length]), entry]);
+  });
+  return Buffer.concat([...parts, Buffer.alloc(2048)]);
+}
+
+test('«Все подписки» появляются только при двух подписках и складывают остаток', () => {
+  const a = { id: 'a', name: 'A', proxies: [{ name: 'x' }], usage: { upload: 1, download: 2, total: 10, expire: 1000 } };
+  const b = { id: 'b', name: 'B', proxies: [{ name: 'x' }], usage: { upload: 0, download: 3, total: 20, expire: 5000 } };
+  assert.equal(mergedSubscription([a]), null);
+  const merged = mergedSubscription([a, b]);
+  assert.equal(merged.id, MERGED);
+  assert.equal(merged.merged, true);
+  assert.deepEqual(merged.proxies.map((p) => p.name), ['x · A', 'x · B']);
+  assert.deepEqual(merged.usage, { upload: 1, download: 5, total: 30, expire: 5000 });
+  const unlimited = mergedSubscription([a, { ...b, usage: null }]);
+  assert.equal(unlimited.usage.total, 0);
+  assert.equal(unlimited.usage.expire, 0);
+});
+
+test('гео-базы: недоступное зеркало пропускается, чужая база отвергается', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-geo-'));
+  const good = { geoip: fakeDat(['ru-blocked', 'private', 'ru']), geosite: fakeDat(['ru-blocked', 'ru-available-only-inside', 'category-ads-all']) };
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    const kind = url.includes('geoip') ? 'geoip' : 'geosite';
+    if (url === GEO_MIRRORS[kind][0]) return new Response('blocked', { status: 403 });
+    return new Response(good[kind]);
+  };
+  const { updated } = await updateGeo(dir, fetchImpl);
+  assert.deepEqual(updated.sort(), ['GeoIP.dat', 'GeoSite.dat']);
+  assert.ok(geodata.readCodes(path.join(dir, 'GeoSite.dat')).has('ru-blocked'));
+  assert.equal(calls.length, 4);
+  // Старая база в нижнем регистре удаляется, а свежая — нет (в Windows это один и тот же файл).
+  fs.writeFileSync(path.join(dir, 'geoip.dat'), 'old');
+  await updateGeo(dir, async (url) => new Response(good[url.includes('geoip') ? 'geoip' : 'geosite']));
+  assert.ok(geodata.readCodes(path.join(dir, 'GeoIP.dat'))?.has('ru-blocked'));
+  assert.ok(geodata.readCodes(path.join(dir, 'GeoSite.dat'))?.has('ru-blocked'));
+
+  // Та же база ещё раз — файлы не трогаем.
+  const again = await updateGeo(dir, async (url) => new Response(good[url.includes('geoip') ? 'geoip' : 'geosite']));
+  assert.deepEqual(again.updated, []);
+
+  // База без российских категорий не заменяет рабочую.
+  const before = fs.readFileSync(path.join(dir, 'GeoIP.dat'));
+  await assert.rejects(updateGeo(dir, async () => new Response(fakeDat(['cn', 'us']))), /Не удалось обновить GeoIP\.dat/);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'GeoIP.dat')), before);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.download')), []);
+});
+
+test('категории без базы убираются из nameserver-policy', () => {
+  const policy = { 'geosite:ru-blocked,youtube,missing': ['https://1.1.1.1/dns-query#VPN'], 'geosite:missing': ['x'], '+.lan': ['y'] };
+  assert.deepEqual(filterNameserverPolicy(policy, new Set(['ru-blocked', 'youtube'])), {
+    'geosite:ru-blocked,youtube': ['https://1.1.1.1/dns-query#VPN'],
+    '+.lan': ['y'],
+  });
+  assert.equal(filterNameserverPolicy(policy, null), policy);
+});
+
+const root = path.join(__dirname, '..');
+const bin = process.platform === 'win32' ? path.join(root, 'resources', 'core', 'mihomo.exe') : path.join(root, 'resources', 'core-linux', 'mihomo');
+const geoDir = path.join(root, 'resources', 'geo');
+const runnable = fs.existsSync(bin) && fs.existsSync(path.join(geoDir, 'GeoSite.dat')) && (process.platform === 'win32' || process.platform === 'linux');
+
+test('стабильность ядра: 5 запусков, 30 перезагрузок конфига, без зависаний', { skip: !runnable && 'нет ядра или гео-баз (npm run fetch:resources, --core-linux)', timeout: 180000 }, async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-core-'));
+  for (const name of ['GeoIP.dat', 'GeoSite.dat']) fs.copyFileSync(path.join(geoDir, name), path.join(work, name));
+  const core = new Core({ binPath: bin, workDir: work });
+  core.controller.port = 19097 + Math.floor(Math.random() * 500);
+  const proxies = [
+    { name: 'Тест-1', type: 'ss', server: '127.0.0.1', port: 9, cipher: 'aes-128-gcm', password: 'x' },
+    { name: 'Тест-2', type: 'trojan', server: '127.0.0.1', port: 9, password: 'x', sni: 'example.com' },
+  ];
+  const modes = ['blocked', 'except-ru', 'global'];
+  const config = (i) => {
+    const cfg = buildConfig({
+      proxies, controller: core.controller,
+      settings: { mode: modes[i % 3], mixedPort: 17890 + (core.controller.port % 1000), adblock: i % 2 === 0, tun: false, autoUpdateLists: false },
+      userSites: [{ domain: `site${i}.example`, action: 'vpn' }],
+    });
+    // Ядро не должно ходить в сеть за базами во время теста.
+    cfg['geo-auto-update'] = false;
+    return toYaml(cfg);
+  };
+  try {
+    for (let run = 0; run < 5; run++) {
+      core.writeConfig(config(run));
+      await core.start();
+      assert.ok(core.running, 'ядро запустилось');
+      const version = await core.api('GET', '/version');
+      assert.ok(version.version, 'API отвечает');
+      for (let i = 0; i < 6; i++) {
+        core.writeConfig(config(run * 6 + i));
+        await core.reload();
+        const { rules } = await core.api('GET', '/rules');
+        assert.ok(rules.length > 3, 'правила загружены');
+      }
+      const { proxies: groups } = await core.api('GET', '/proxies');
+      assert.ok(groups['VPN'] && groups['Авто · лучший'], 'группы на месте');
+      await core.api('PUT', `/proxies/${encodeURIComponent('VPN')}`, { name: 'Тест-2' });
+      await core.stop();
+      // Порт API освобождается — следующий запуск не должен упасть.
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(core.running, false);
+    }
+  } finally {
+    await core.stop();
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});

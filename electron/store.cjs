@@ -28,15 +28,42 @@ class Store {
   constructor(dir) {
     this.file = path.join(dir, 'halo-state.json');
     this.data = structuredClone(EMPTY);
+    this.recovered = null;
+    let text;
     try {
-      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      text = fs.readFileSync(this.file, 'utf8');
+    } catch {
+      return; // первый запуск
+    }
+    try {
+      const saved = JSON.parse(text);
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('не объект');
       this.data = {
         ...this.data,
         ...saved,
         settings: { ...DEFAULT_SETTINGS, ...saved.settings, categories: { ...DEFAULT_CATEGORIES, ...saved.settings?.categories } },
       };
+      for (const key of ['profiles', 'appRules', 'userSites', 'networkEvents', 'routingProfiles', 'routingGroups', 'routingBindings']) {
+        if (!Array.isArray(this.data[key])) this.data[key] = structuredClone(EMPTY[key]);
+      }
+      // Группы, резервный канал, страна выхода и профили по сетям убраны из интерфейса —
+      // их остатки не должны незаметно влиять на маршрут.
+      this.data.appRules = this.data.appRules.map(({ groupId, inheritRoute, fallback, country, returnMode, ...rule }) => rule);
+      this.data.routingBindings = [];
+      if (this.data.activeProfileId === MERGED && this.data.profiles.length < 2) this.data.activeProfileId = this.data.profiles[0]?.id || null;
+      for (const key of ['temporaryRoutes', 'trafficUsage']) {
+        if (!this.data[key] || typeof this.data[key] !== 'object' || Array.isArray(this.data[key])) this.data[key] = {};
+      }
     } catch {
-      /* первый запуск */
+      // Файл повреждён (например, сбой питания при записи). Не затираем его молча — откладываем копию,
+      // чтобы подписки можно было восстановить вручную.
+      this.recovered = `${this.file}.broken-${Date.now()}`;
+      try {
+        fs.copyFileSync(this.file, this.recovered);
+      } catch {
+        this.recovered = null;
+      }
+      this.data = structuredClone(EMPTY);
     }
   }
 
@@ -52,7 +79,8 @@ class Store {
   }
 
   get activeProfile() {
-    if (this.data.activeProfileId === MERGED) return mergedSubscription(this.data.profiles);
+    // «Все подписки» без второй подписки не существует — тогда активна единственная оставшаяся.
+    if (this.data.activeProfileId === MERGED) return mergedSubscription(this.data.profiles) || this.data.profiles[0] || null;
     return this.data.profiles.find((p) => p.id === this.data.activeProfileId) || null;
   }
 }

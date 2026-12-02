@@ -77,11 +77,14 @@ test('ядро через службу: запуск, логи, остановк
   const service = new ServiceClient({ exePath: '', corePath: '', secretFile: path.join(dir, 'service.key'), pipe });
   const core = new Core({ binPath: path.join(dir, 'нет.exe'), workDir: dir, service });
   core.controller.port = api.address().port;
+  core.writeConfig('mode: direct\n');
   try {
     await core.start();
     assert.ok(core.running && core.viaService);
     const start = cmds.find((c) => c.cmd === 'start');
-    assert.equal(start.configPath, core.configPath);
+    assert.equal(start.config, fs.readFileSync(core.configPath, 'utf8'));
+    assert.equal(start.geoDir, core.workDir);
+    assert.equal(start.configPath, undefined);
     assert.equal(start.ownerPid, process.pid);
     await new Promise((r) => setTimeout(r, 400));
     assert.ok(core.logs.some((l) => l.line.includes('Start initial configuration')));
@@ -127,7 +130,7 @@ test('halo-service.exe запускает mihomo по команде', { skip: !
 
     const bad = new ServiceClient({ exePath: '', corePath: '', secretFile: path.join(dir, 'other.key') });
     await assert.rejects(bad.request('status'), /секрет/);
-    await assert.rejects(client.request('start', { configPath: 'C:\\x\\..\\y.txt', workDir: dir }), /Недопустимый путь|yaml/);
+    await assert.rejects(client.request('start', { config: '', geoDir: dir }), /Пустой конфиг/);
 
     const port = 20000 + Math.floor(Math.random() * 20000);
     core.controller.port = port;
@@ -141,12 +144,17 @@ test('halo-service.exe запускает mihomo по команде', { skip: !
     assert.ok(st.pid > 0);
     assert.ok(st.coreHash.length === 64);
     assert.ok((await core.api('GET', '/version')).version);
+    // Ядро работает в папке службы, а не в папке пользователя; перезагрузка конфига проходит через службу.
+    assert.ok(!st.configPath.startsWith(core.workDir));
+    await core.reload();
+    // Путь вне папки ядра mihomo отклоняет — подсунуть конфиг из чужой папки через API нельзя.
+    await assert.rejects(core.api('PUT', '/configs?force=true', { path: core.configPath }));
     await core.stop();
     assert.equal((await client.request('status')).running, false);
 
     // Клиент завершился аварийно — служба сама гасит ядро, чтобы TUN не остался висеть.
     const owner = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
-    await client.request('start', { configPath: core.configPath, workDir: core.workDir, ownerPid: owner.pid });
+    await client.request('start', { config: fs.readFileSync(core.configPath, 'utf8'), geoDir: core.workDir, ownerPid: owner.pid });
     assert.equal((await client.request('status')).running, true);
     owner.kill();
     let st2;

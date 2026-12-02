@@ -5,6 +5,11 @@
 // Каждый запрос несёт секрет из файла, путь к которому задан при установке (лежит в профиле пользователя).
 // Ядро запускается только своё — mihomo.exe рядом со службой в Program Files, путь от клиента не принимается.
 //
+// Безопасность: ядро работает от SYSTEM и пишет файлы в свою рабочую папку (кэш, провайдеры правил, панель).
+// Поэтому рабочая папка — только своя, Program Files\Halo Service\core с доступом SYSTEM и администраторам.
+// Клиент передаёт текст конфига, а не путь; гео-базы служба копирует к себе сама. Иначе любая программа
+// пользователя могла бы через службу записать файл куда угодно от имени SYSTEM.
+//
 // halo-service.exe install <файл-секрета> <mihomo.exe> [журнал]  — скопировать в Program Files, зарегистрировать и запустить
 // halo-service.exe uninstall [журнал]                           — остановить и удалить
 // Журнал: при запуске через UAC вывод теряется, поэтому причина сбоя пишется в этот файл — клиент показывает её пользователю.
@@ -25,7 +30,7 @@ using System.Web.Script.Serialization;
 static class Program
 {
     public const string ServiceName = "HaloService";
-    public const string Version = "1";
+    public const string Version = "2";
 
     static int Main(string[] args)
     {
@@ -36,14 +41,16 @@ static class Program
             switch (verb)
             {
                 case "--service":
-                    ServiceBase.Run(new HaloService(args[1], Path.Combine(ExeDir(), "mihomo.exe")));
+                    ServiceBase.Run(new HaloService(args[1], Path.Combine(ExeDir(), "mihomo.exe"), Path.Combine(ExeDir(), "core")));
                     return 0;
                 case "install":
                     return Installer.Install(args[1], args[2]);
                 case "uninstall":
                     return Installer.Uninstall();
                 case "run":
-                    var server = new Server(args[1], args.Length > 2 ? args[2] : Path.Combine(ExeDir(), "mihomo.exe"));
+                    // Отладочный режим работает от имени пользователя — рабочая папка во временной папке.
+                    var server = new Server(args[1], args.Length > 2 ? args[2] : Path.Combine(ExeDir(), "mihomo.exe"),
+                        Path.Combine(Path.GetTempPath(), "halo-service-run-" + Process.GetCurrentProcess().Id), false);
                     server.Start();
                     Console.WriteLine("Halo Service слушает \\\\.\\pipe\\halo-service, Enter — выход");
                     Console.ReadLine();
@@ -75,10 +82,10 @@ class HaloService : ServiceBase
 {
     readonly Server server;
 
-    public HaloService(string secretFile, string corePath)
+    public HaloService(string secretFile, string corePath, string runtimeDir)
     {
         ServiceName = Program.ServiceName;
-        server = new Server(secretFile, corePath);
+        server = new Server(secretFile, corePath, runtimeDir, true);
     }
 
     protected override void OnStart(string[] args) { server.Start(); }
@@ -102,9 +109,14 @@ class Server
 {
     const string PipeName = "halo-service";
     const int MaxLogs = 300;
+    const int MaxRequest = 16 * 1024 * 1024;
+    const long MaxGeoFile = 300L * 1024 * 1024;
+    static readonly string[] GeoFiles = { "GeoIP.dat", "GeoSite.dat" };
 
     readonly string secretFile;
     readonly string corePath;
+    readonly string runtimeDir;
+    readonly bool protectRuntime;
     readonly string coreHash;
     readonly object sync = new object();
     readonly ManualResetEvent stopping = new ManualResetEvent(false);
@@ -117,10 +129,12 @@ class Server
     Timer ownerWatch;
     Thread acceptThread;
 
-    public Server(string secretFile, string corePath)
+    public Server(string secretFile, string corePath, string runtimeDir, bool protectRuntime)
     {
         this.secretFile = secretFile;
         this.corePath = corePath;
+        this.runtimeDir = runtimeDir;
+        this.protectRuntime = protectRuntime;
         coreHash = File.Exists(corePath) ? Sha256(corePath) : "";
     }
 
@@ -187,13 +201,13 @@ class Server
 
     void Serve(NamedPipeServerStream pipe)
     {
-        var json = new JavaScriptSerializer();
+        var json = new JavaScriptSerializer { MaxJsonLength = MaxRequest };
         using (pipe)
         {
             Dictionary<string, object> reply;
             try
             {
-                string line = ReadLine(pipe, 65536);
+                string line = ReadLine(pipe, MaxRequest);
                 var req = json.Deserialize<Dictionary<string, object>>(line);
                 reply = Handle(req);
             }
@@ -235,7 +249,8 @@ class Server
         string cmd = Str(req, "cmd");
         lock (sync)
         {
-            if (cmd == "start") StartCore(Str(req, "configPath"), Str(req, "workDir"), Convert.ToInt32(req.ContainsKey("ownerPid") ? req["ownerPid"] : 0));
+            if (cmd == "start") StartCore(Str(req, "config"), Str(req, "geoDir"), Convert.ToInt32(req.ContainsKey("ownerPid") ? req["ownerPid"] : 0));
+            else if (cmd == "config") WriteRuntime(Str(req, "config"), Str(req, "geoDir"));
             else if (cmd == "stop") StopCore();
             else if (cmd != "status") throw new Exception("Неизвестная команда: " + cmd);
             return Status(req.ContainsKey("since") ? Convert.ToInt64(req["since"]) : 0);
@@ -256,28 +271,75 @@ class Server
             { "exitCode", exitCode },
             { "seq", seq },
             { "logs", lines },
+            { "configPath", Path.Combine(runtimeDir, "config.yaml") },
         };
     }
 
-    void StartCore(string configPath, string workDir, int owner)
+    /** Своя рабочая папка ядра: создаётся службой, доступ только у SYSTEM и администраторов. */
+    void PrepareRuntime()
+    {
+        if (!protectRuntime)
+        {
+            Directory.CreateDirectory(runtimeDir);
+            return;
+        }
+        var sec = new DirectorySecurity();
+        sec.SetAccessRuleProtection(true, false);
+        var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        foreach (var sid in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+        {
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid, null), FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        }
+        if (Directory.Exists(runtimeDir))
+        {
+            if ((File.GetAttributes(runtimeDir) & FileAttributes.ReparsePoint) != 0) throw new Exception("Рабочая папка ядра подменена ссылкой");
+            Directory.SetAccessControl(runtimeDir, sec);
+        }
+        else Directory.CreateDirectory(runtimeDir, sec);
+    }
+
+    /** Записывает конфиг и копирует гео-базы пользователя в рабочую папку ядра. */
+    void WriteRuntime(string config, string geoDir)
+    {
+        if (string.IsNullOrEmpty(config)) throw new Exception("Пустой конфиг");
+        PrepareRuntime();
+        File.WriteAllText(Path.Combine(runtimeDir, "config.yaml"), config, new UTF8Encoding(false));
+        if (string.IsNullOrEmpty(geoDir) || !Path.IsPathRooted(geoDir) || geoDir.StartsWith("\\\\")) return;
+        foreach (var name in GeoFiles)
+        {
+            try
+            {
+                var src = new FileInfo(Path.Combine(geoDir, name));
+                if (!src.Exists || (src.Attributes & FileAttributes.ReparsePoint) != 0 || src.Length > MaxGeoFile) continue;
+                var dst = new FileInfo(Path.Combine(runtimeDir, name));
+                if (dst.Exists && dst.Length == src.Length && dst.LastWriteTimeUtc >= src.LastWriteTimeUtc) continue;
+                string tmp = dst.FullName + ".tmp";
+                File.Copy(src.FullName, tmp, true);
+                File.Copy(tmp, dst.FullName, true);
+                File.Delete(tmp);
+            }
+            catch (Exception e)
+            {
+                AddLog("Halo Service: не удалось скопировать " + name + ": " + e.Message);
+            }
+        }
+    }
+
+    void StartCore(string config, string geoDir, int owner)
     {
         if (!File.Exists(corePath)) throw new Exception("Не найдено ядро: " + corePath);
-        CheckPath(configPath);
-        CheckPath(workDir);
-        string ext = Path.GetExtension(configPath).ToLowerInvariant();
-        if (ext != ".yaml" && ext != ".yml") throw new Exception("Конфиг должен быть .yaml");
-        if (!File.Exists(configPath)) throw new Exception("Нет файла конфига: " + configPath);
-        if (!Directory.Exists(workDir)) throw new Exception("Нет рабочей папки: " + workDir);
-
         StopCore();
+        WriteRuntime(config, geoDir);
         exitCode = null;
-        var psi = new ProcessStartInfo(corePath, "-d \"" + workDir.TrimEnd('\\') + "\" -f \"" + configPath + "\"")
+        string configPath = Path.Combine(runtimeDir, "config.yaml");
+        var psi = new ProcessStartInfo(corePath, "-d \"" + runtimeDir.TrimEnd('\\') + "\" -f \"" + configPath + "\"")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            WorkingDirectory = workDir,
+            WorkingDirectory = runtimeDir,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
@@ -392,12 +454,6 @@ class Server
         int diff = 0;
         for (int i = 0; i < given.Length; i++) diff |= given[i] ^ expected[i];
         return diff == 0;
-    }
-
-    static void CheckPath(string p)
-    {
-        if (string.IsNullOrEmpty(p) || !Path.IsPathRooted(p) || p.StartsWith("\\\\") || p.IndexOf('"') >= 0)
-            throw new Exception("Недопустимый путь: " + p);
     }
 
     static string Str(Dictionary<string, object> d, string key)

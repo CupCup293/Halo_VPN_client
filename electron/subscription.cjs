@@ -2,6 +2,47 @@
 const yaml = require('js-yaml');
 
 const SUB_USER_AGENT = 'clash.meta';
+const MAX_BODY = 20 * 1024 * 1024;
+const MAX_PROXIES = 5000;
+// Типы серверов, которые принимаются из подписки. Служебные (direct, dns, reject) и ssh (ключ — путь к файлу
+// на диске) не принимаем: подписка — внешние данные и попадает прямо в конфиг ядра.
+const PROXY_TYPES = new Set(['ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard', 'socks5', 'http', 'snell', 'anytls', 'mieru']);
+
+/** Оставляет только корректные серверы допустимых типов, не больше MAX_PROXIES. */
+function cleanProxies(list) {
+  const out = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+    const type = String(p.type || '').toLowerCase();
+    if (!PROXY_TYPES.has(type) || typeof p.server !== 'string' || !p.server.trim()) continue;
+    const name = String(p.name ?? `${p.server}:${p.port}`).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
+    if (!name) continue;
+    out.push({ ...p, type, name });
+    if (out.length >= MAX_PROXIES) break;
+  }
+  return out;
+}
+
+/** Тело ответа, но не больше MAX_BODY — огромный ответ не должен съесть память. */
+async function readLimited(res) {
+  const declared = Number(res.headers.get('content-length')) || 0;
+  if (declared > MAX_BODY) throw new Error('Подписка слишком большая');
+  if (!res.body?.getReader) return res.text();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY) {
+      reader.cancel().catch(() => {});
+      throw new Error('Подписка слишком большая');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 function b64decode(s) {
   const norm = s.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
@@ -239,6 +280,11 @@ function fromSingBox(obj) {
 
 /** Разбирает тело подписки, возвращает { proxies, format }. */
 function parseSubscription(text) {
+  const { proxies, format } = parseBody(text);
+  return { proxies: cleanProxies(proxies), format };
+}
+
+function parseBody(text) {
   const body = text.trim();
   if (body.startsWith('{')) {
     try {
@@ -291,7 +337,7 @@ async function fetchSubscription(url, fetchImpl = fetch) {
     throw new Error(`Не удалось загрузить подписку (${why}). Если сайт заблокирован, включите «Обновлять через VPN».`);
   }
   if (!res.ok) throw new Error(`Сервер подписки ответил ${res.status}`);
-  const text = await res.text();
+  const text = await readLimited(res);
   const { proxies, format } = parseSubscription(text);
   if (!proxies.length) throw new Error('В подписке не найдено ни одного сервера');
   const interval = Number(res.headers.get('profile-update-interval')) || 0;

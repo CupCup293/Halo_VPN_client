@@ -1,0 +1,166 @@
+name: Release
+
+# Релиз собирается при:
+#  - push тега v<версия> (версия должна совпадать с package.json);
+#  - изменении package.json в main;
+#  - ручном запуске (Actions → Release → Run workflow).
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Тег $GITHUB_REF_NAME не совпадает с версией package.json ($version)"
+            exit 1
+          fi
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      # Ядро и списки блокировок нужны тесту стабильности (запускает настоящий mihomo).
+      - run: node scripts/fetch-resources.cjs --geo
+      # Служба собирается из исходника до тестов: тест запускает настоящую halo-service.exe.
+      - run: node scripts/build-service.cjs --force
+      - run: npm test
+      - name: Prepare Windows packaging tools
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA 'electron-builder/Cache/winCodeSign'
+          $archive = Join-Path $env:RUNNER_TEMP 'winCodeSign.7z'
+          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z' -OutFile $archive
+          & node_modules/7zip-bin/win/x64/7za.exe x -y '-x!darwin' $archive "-o$cache/winCodeSign-2.6.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Обычный установщик: списки блокировок Halo скачает при первом подключении.
+      - run: npm run dist -- --x64 --publish never
+      - name: Check installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $name = "Halo-Setup-$env:VERSION.exe"
+          $setup = Get-Item "release/$name" -ErrorAction Stop
+          if ($setup.Length -lt 20MB -or $setup.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Invalid installer' }
+          foreach ($f in 'core/mihomo.exe', 'service/halo-service.exe') {
+            if (-not (Test-Path "release/win-unpacked/resources/$f")) { throw "Нет $f в сборке" }
+          }
+          if (Test-Path 'release/win-unpacked/resources/geo') { throw 'В обычном установщике не должно быть баз' }
+          $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+      # Offline-установщик: то же приложение, списки блокировок уже внутри — ставится без интернета.
+      - run: npx electron-builder --win --x64 --publish never --config electron-builder.offline.cjs
+      - name: Check offline installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $name = "Halo-Setup-$env:VERSION-Offline.exe"
+          $setup = Get-Item "release/$name" -ErrorAction Stop
+          if ($setup.Length -lt 40MB -or $setup.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Invalid offline installer' }
+          foreach ($f in 'core/mihomo.exe', 'service/halo-service.exe', 'geo/GeoIP.dat', 'geo/GeoSite.dat') {
+            if (-not (Test-Path "release/win-unpacked/resources/$f")) { throw "Нет $f в Offline-сборке" }
+          }
+          $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            release/Halo-Setup-*.exe
+            release/Halo-Setup-*.exe.sha256
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: node scripts/fetch-resources.cjs --geo --core-linux
+      - run: npm test
+      - run: npm run dist:linux -- --x64 --publish never
+      - name: Check packages
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd release
+          for f in core/mihomo geo/GeoIP.dat geo/GeoSite.dat; do
+            test -s "linux-unpacked/resources/$f" || { echo "::error::Нет $f в сборке"; exit 1; }
+          done
+          test -x linux-unpacked/resources/core/mihomo
+          linux-unpacked/resources/core/mihomo -v
+          ls -la Halo-$VERSION-linux-*
+          for f in Halo-$VERSION-linux-*.AppImage Halo-$VERSION-linux-*.tar.gz; do
+            sha256sum "$f" > "$f.sha256"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            release/Halo-*-linux-*.AppImage
+            release/Halo-*-linux-*.tar.gz
+            release/Halo-*-linux-*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          cd dist-release
+          for f in *.sha256; do sha256sum --check "$f"; done
+          # Описание релиза — раздел этой версии из CHANGELOG.md.
+          awk -v v="## $VERSION" '$0 ~ "^## " { p = index($0, v) == 1; next } p' ../CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || echo "Halo VPN $tag" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false ]; then
+              echo "Release $tag is already public"
+              exit 0
+            fi
+            gh release upload "$tag" * --clobber
+          else
+            gh release create "$tag" * --target "$GITHUB_SHA" --draft --title "Halo VPN $tag" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release edit "$tag" --draft=false --latest
