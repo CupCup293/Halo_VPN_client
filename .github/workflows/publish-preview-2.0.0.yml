@@ -1,0 +1,68 @@
+name: Publish Halo VPN 2.0.0 preview
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-preview-2.0.0.yml']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency: publish-preview-2-0-0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '46904493591'
+      SOURCE_SHA: b97872d266635d8df91dff55702bba766afbc087
+      PREVIEW_TAG: v2.0.0-rc.1
+    steps:
+      - name: Verify the build provenance
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .head_branch == "main" and .conclusion == "success"'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          path: packages
+          merge-multiple: true
+      - name: Verify and publish the preview packages
+        working-directory: packages
+        run: |
+          assets=(Halo-Setup-2.0.0.exe Halo-Setup-2.0.0-Offline.exe Halo-2.0.0-linux-x86_64.AppImage Halo-2.0.0-linux-x64.tar.gz)
+          upload=()
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+            test -s "$asset.sha256"
+            sha256sum --check "$asset.sha256"
+            upload+=("$asset" "$asset.sha256")
+          done
+          if gh release view "$PREVIEW_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$PREVIEW_TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
+            if [ "$(gh release view "$PREVIEW_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false ]; then
+              exit 0
+            fi
+            gh release upload "$PREVIEW_TAG" "${upload[@]}" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            cat > "$RUNNER_TEMP/preview-notes.md" <<'EOF'
+          Проверочная сборка Halo VPN 2.0.0. Суточный прогон и проверка Kill Switch с TUN на Windows ещё продолжаются.
+
+          - **Windows x64** · `Halo-Setup-2.0.0.exe` и `Halo-Setup-2.0.0-Offline.exe`. Офлайн-установщик включает геобазы.
+          - **Linux x64** · AppImage и tar.gz с геобазами.
+
+          Для всех пакетов приложены контрольные суммы SHA-256. Стабильный выпуск остаётся 1.7.0.
+          EOF
+            gh release create "$PREVIEW_TAG" "${upload[@]}" -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+              --draft --prerelease --latest=false --title "Halo VPN 2.0.0 RC 1" --notes-file "$RUNNER_TEMP/preview-notes.md"
+          fi
+          gh release edit "$PREVIEW_TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
