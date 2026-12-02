@@ -5,6 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
+const { once } = require('node:events');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 
 const CHECK_TIMEOUT = 15000;
 const DOWNLOAD_TIMEOUT = 15 * 60 * 1000;
@@ -162,33 +165,28 @@ class Updater extends EventEmitter {
       const total = Number(res.headers.get('content-length')) || release.installer.size || 0;
       if (total > MAX_INSTALLER) throw new Error('установщик слишком большой');
       const hash = crypto.createHash('sha256');
-      const out = fs.createWriteStream(partial);
       let received = 0;
       let lastEmit = 0;
-      try {
-        const reader = res.body.getReader();
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          received += value.byteLength;
-          if (received > MAX_INSTALLER) throw new Error('установщик слишком большой');
-          hash.update(value);
-          if (!out.write(value)) await new Promise((resolve) => out.once('drain', resolve));
+      const verifyChunk = new Transform({
+        transform: (chunk, _encoding, done) => {
+          received += chunk.length;
+          if (received > MAX_INSTALLER) return done(new Error('установщик слишком большой'));
+          hash.update(chunk);
           if (total && Date.now() - lastEmit > 250) {
             lastEmit = Date.now();
             this.set({ progress: Math.min(0.99, received / total) });
           }
-        }
-      } finally {
-        await new Promise((resolve) => out.end(resolve));
-      }
+          done(null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(res.body), verifyChunk, fs.createWriteStream(partial));
       if (hash.digest('hex') !== expected) throw new Error('контрольная сумма не совпала, файл повреждён');
       fs.renameSync(partial, target);
       this.file = target;
       this.set({ status: 'ready', progress: 1 });
       return this.state;
     } catch (error) {
-      fs.rmSync(partial, { force: true });
+      try { fs.rmSync(partial, { force: true }); } catch { /* сохраняем причину ошибки записи */ }
       const message = error.name === 'TimeoutError' ? 'загрузка заняла слишком много времени' : error.message;
       this.set({ status: 'error', progress: undefined, error: `Не удалось скачать обновление: ${message}` });
       throw new Error(this.state.error);
@@ -196,9 +194,10 @@ class Updater extends EventEmitter {
   }
 
   /** Запускает установщик NSIS в тихом режиме; после установки он сам запустит Halo (--force-run). */
-  launchInstaller() {
+  async launchInstaller() {
     if (this.state.status !== 'ready' || !this.file || !fs.existsSync(this.file)) throw new Error('Сначала скачайте обновление');
     const child = spawn(this.file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
+    await once(child, 'spawn');
     child.unref();
   }
 

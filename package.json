@@ -1,6 +1,6 @@
 {
   "name": "halo-vpn",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Halo VPN",
   "main": "electron/main.cjs",
   "private": true,
@@ -29,8 +29,8 @@
     "concurrently": "^9.1.0",
     "country-flag-icons": "^1.5.13",
     "cross-env": "^7.0.3",
-    "electron": "^33.2.1",
-    "electron-builder": "^25.1.8",
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
     "framer-motion": "^11.15.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -38,9 +38,17 @@
     "vite": "^6.0.3",
     "wait-on": "^8.0.1"
   },
+  "overrides": {
+    "minimatch@9": "11.0.10",
+    "minimatch@10": "11.0.10",
+    "tar@7": "8.0.5"
+  },
   "build": {
     "appId": "app.halo.vpn",
     "productName": "Halo",
+    "toolsets": {
+      "winCodeSign": "1.1.0"
+    },
     "directories": {
       "output": "release"
     },

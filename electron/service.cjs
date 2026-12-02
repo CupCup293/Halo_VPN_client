@@ -62,7 +62,13 @@ class ServiceClient {
       const sock = net.connect(this.pipe);
       let buf = '';
       const timer = setTimeout(() => sock.destroy(new Error('Служба Halo не отвечает')), timeout);
-      sock.on('connect', () => sock.write(JSON.stringify({ cmd, secret: this.secret(), ...extra }) + '\n'));
+      sock.on('connect', () => {
+        try {
+          sock.write(JSON.stringify({ ...extra, cmd, secret: this.secret() }) + '\n');
+        } catch (error) {
+          sock.destroy(error);
+        }
+      });
       sock.on('data', (d) => {
         buf += d;
         const nl = buf.indexOf('\n');

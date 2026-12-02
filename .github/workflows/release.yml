@@ -49,14 +49,6 @@ jobs:
       # Служба собирается из исходника до тестов: тест запускает настоящую halo-service.exe.
       - run: node scripts/build-service.cjs --force
       - run: npm test
-      - name: Prepare Windows packaging tools
-        shell: pwsh
-        run: |
-          $cache = Join-Path $env:LOCALAPPDATA 'electron-builder/Cache/winCodeSign'
-          $archive = Join-Path $env:RUNNER_TEMP 'winCodeSign.7z'
-          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z' -OutFile $archive
-          & node_modules/7zip-bin/win/x64/7za.exe x -y '-x!darwin' $archive "-o$cache/winCodeSign-2.6.0"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Обычный установщик: списки блокировок Halo скачает при первом подключении.
       - run: npm run dist -- --x64 --publish never
       - name: Check installer
@@ -119,6 +111,10 @@ jobs:
           done
           test -x linux-unpacked/resources/core/mihomo
           linux-unpacked/resources/core/mihomo -v
+          export HALO_SNAP="$RUNNER_TEMP/halo-linux-screens"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/halo-linux-config"
+          timeout 60s xvfb-run -a linux-unpacked/halo-vpn --no-sandbox --disable-gpu
+          test -s "$HALO_SNAP/0.png"
           ls -la Halo-$VERSION-linux-*
           for f in Halo-$VERSION-linux-*.AppImage Halo-$VERSION-linux-*.tar.gz; do
             sha256sum "$f" > "$f.sha256"

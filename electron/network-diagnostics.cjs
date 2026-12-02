@@ -25,13 +25,13 @@ function observedRoute(connection, config, observedAt = Date.now()) {
   };
 }
 
-function freePort() {
+function freePort(port = 0, host = '127.0.0.1') {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
+    server.listen(port, host, () => {
+      const address = server.address();
+      server.close((error) => error ? reject(error) : resolve(address.port));
     });
   });
 }
@@ -39,7 +39,7 @@ function freePort() {
 async function probeExit(listener) {
   if (!listener) throw new Error('По этому каналу нет активного маршрута');
   const [{ username, password }] = listener.users;
-  const { stdout } = await exec('curl.exe', [
+  const { stdout } = await exec(process.platform === 'win32' ? 'curl.exe' : 'curl', [
     '--disable', '--silent', '--show-error', '--fail', '--max-time', '8', '--noproxy', '',
     '--proxy', `http://127.0.0.1:${listener.port}`, '--proxy-user', `${username}:${password}`,
     'https://ipinfo.io/json',

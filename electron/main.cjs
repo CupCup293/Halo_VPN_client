@@ -7,7 +7,7 @@ const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { buildConfig, toYaml, CATEGORIES, VPN, AUTO, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setLinuxAutostart, setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
@@ -44,6 +44,7 @@ let core;
 let service;
 let updater;
 let lifecycle = Promise.resolve();
+let configQueue = Promise.resolve();
 let geoState = { updating: false, error: null };
 let geoRun = null;
 let serviceInfo = { installed: false, running: false, outdated: false };
@@ -78,7 +79,10 @@ const notified = new Map();
 const resource = (...p) => (app.isPackaged ? path.join(process.resourcesPath, ...p) : path.join(__dirname, '..', 'resources', ...p));
 // Offline-установщик несёт списки блокировок внутри; обычный скачивает их при первом подключении.
 const bundledGeo = () => require('node:fs').existsSync(resource('geo', 'GeoSite.dat'));
-const coreBin = () => resource('core', process.platform === 'win32' ? 'mihomo.exe' : 'mihomo');
+function coreBin() {
+  if (process.platform === 'win32') return resource('core', 'mihomo.exe');
+  return resource(app.isPackaged ? 'core' : 'core-linux', 'mihomo');
+}
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -308,16 +312,16 @@ async function refreshChannelHealth() {
   health = Object.fromEntries(updates.filter(([, data]) => data));
 }
 
-function currentConfigYaml() {
-  return toYaml(currentConfig());
-}
-
-async function applyConfig() {
-  prepareGeo();
-  const next = currentConfig();
-  core.writeConfig(toYaml(next));
-  if (core.running) await core.reload();
-  appliedConfig = next;
+function applyConfig() {
+  const result = configQueue.then(async () => {
+    prepareGeo();
+    const next = currentConfig();
+    core.writeConfig(toYaml(next));
+    if (core.running) await core.reload();
+    appliedConfig = next;
+  });
+  configQueue = result.catch(() => {});
+  return result;
 }
 
 function queueAppNetwork(task) {
@@ -458,14 +462,16 @@ async function assignProbePorts() {
 
 /** TUN доступен: есть служба Halo Service или приложение запущено от администратора. */
 async function canTun() {
-  return (await service.ready()) || (await isAdmin());
+  if (process.platform === 'win32' && await service.ready()) return true;
+  if (await isAdmin()) return true;
+  return !process.env.APPIMAGE && await hasLinuxTunCapability(core.binPath);
 }
 
 function needAdminError() {
   const err = new Error(process.platform === 'win32'
     ? 'Для TUN-режима установите службу Halo (Настройки → Сеть) или запустите Halo от администратора'
-    : 'Для TUN-режима запустите Halo от root или выдайте ядру право: sudo setcap cap_net_admin,cap_net_bind_service+ep <путь к mihomo>');
-  err.code = 'NEED_ADMIN';
+    : 'Для TUN распакуйте Linux-архив и выдайте ядру право: sudo setcap cap_net_admin,cap_net_bind_service+ep resources/core/mihomo');
+  err.code = process.platform === 'win32' ? 'NEED_ADMIN' : 'NEED_TUN_PRIVILEGES';
   return err;
 }
 
@@ -494,11 +500,18 @@ function disconnect() {
 }
 
 async function connectNow() {
+  if (quitting) throw new Error('Halo завершает работу');
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
   if (s.tun && !(await canTun())) throw needAdminError();
+  try {
+    await freePort(s.mixedPort, s.allowLan ? '0.0.0.0' : '127.0.0.1');
+  } catch (error) {
+    throw new Error(`Не удалось открыть порт ${s.mixedPort}: ${error.message}`);
+  }
   await ensureGeo();
+  core.controller.port = await freePort();
   await assignProbePorts();
   await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
@@ -539,6 +552,7 @@ function resetSession() {
 }
 
 async function disconnectNow() {
+  connected = false;
   if (proxySetByUs) {
     await setSystemProxy(false).catch(() => {});
     proxySetByUs = false;
@@ -770,12 +784,15 @@ async function refreshConflicts() {
 
 /** Пока Halo подключён с системным прокси, прокси должен указывать на Halo. */
 async function guardProxy() {
-  const s = store.data.settings;
-  if (!connected || !s.systemProxy) return;
-  if (await foreignProxy(s.mixedPort)) {
-    await setSystemProxy(true, s.mixedPort).catch(() => {});
-    proxySetByUs = true;
-  }
+  if (!connected) return;
+  return serial(async () => {
+    const s = store.data.settings;
+    if (!connected || !s.systemProxy) return;
+    if (await foreignProxy(s.mixedPort)) {
+      await setSystemProxy(true, s.mixedPort);
+      proxySetByUs = true;
+    }
+  });
 }
 
 /** Предупреждения о подписке: срок < 3 дней, трафика < 10%. Не чаще раза в сутки. */
@@ -906,7 +923,11 @@ function updateTray() {
   tray.setImage(nativeImage.createFromBuffer(circlePng(32, connected)).resize({ width: 16, height: 16 }));
   tray.setToolTip(`${APP_NAME} — ${connected ? 'подключено' : 'отключено'}`);
   const s = store.data.settings;
-  const setMode = (mode) => setSettings({ mode });
+  const traySettings = (settings) => setSettings(settings).catch((error) => {
+    broadcast();
+    notify(APP_NAME, error.message);
+  });
+  const setMode = (mode) => traySettings({ mode });
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: connected ? 'Отключить' : 'Подключить', click: toggle },
@@ -936,8 +957,8 @@ function updateTray() {
         })),
       },
       { type: 'separator' },
-      { label: 'Системный прокси', type: 'checkbox', checked: s.systemProxy, click: (i) => setSettings({ systemProxy: i.checked }) },
-      { label: 'TUN-режим', type: 'checkbox', checked: s.tun, click: (i) => setSettings({ tun: i.checked }) },
+      { label: 'Системный прокси', type: 'checkbox', checked: s.systemProxy, click: (i) => traySettings({ systemProxy: i.checked }) },
+      { label: 'TUN-режим', type: 'checkbox', checked: s.tun, click: (i) => traySettings({ tun: i.checked }) },
       { type: 'separator' },
       ...updateTrayItems(),
       { label: 'Открыть Halo', click: showWindow },
@@ -955,34 +976,50 @@ function updateTrayItems() {
   return [];
 }
 
-async function setSettings(input) {
+function setSettings(input) {
+  return serial(() => setSettingsNow(input));
+}
+
+async function setSettingsNow(input) {
   const partial = validate.settingsPatch(input, Object.keys(CATEGORIES));
   const before = store.data.settings;
   const next = { ...before, ...partial, categories: { ...before.categories, ...(partial.categories || {}) } };
-  if (partial.tun && !before.tun && connected && !core.viaService && !(await isAdmin())) {
-    // Ядро запущено без прав: TUN поднимется только после переподключения через службу.
-    if (await service.ready()) {
-      store.data.settings = next;
-      store.save();
-      await disconnect();
-      await connect().catch((e) => send('error', { message: e.message, code: e.code }));
-      return publicState();
+  const wasConnected = connected;
+  const enableTun = next.tun && !before.tun;
+  if (wasConnected && enableTun && !(await canTun())) throw needAdminError();
+  const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
+  const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
+  try {
+    if (restart) await disconnectNow();
+    store.data.settings = next;
+    if (restart) await connectNow();
+    else {
+      await applyConfig();
+      if (changeProxy) {
+        await setSystemProxy(next.systemProxy, next.mixedPort);
+        proxySetByUs = next.systemProxy;
+      }
     }
-    const err = needAdminError();
-    send('error', { message: err.message, code: err.code });
-    return publicState();
-  }
-  store.data.settings = next;
-  store.save();
-  if (connected) {
-    if (partial.systemProxy !== undefined || partial.mixedPort !== undefined) {
-      await setSystemProxy(next.systemProxy, next.mixedPort).catch(() => {});
-      proxySetByUs = next.systemProxy;
+    store.save();
+  } catch (error) {
+    store.data.settings = before;
+    try {
+      if (restart) {
+        if (core.running || proxySetByUs) await disconnectNow();
+        await connectNow();
+      } else {
+        if (changeProxy) {
+          await setSystemProxy(before.systemProxy, before.mixedPort);
+          proxySetByUs = before.systemProxy;
+        }
+        await applyConfig();
+      }
+    } catch (rollbackError) {
+      broadcast();
+      throw new Error(`${error.message}. Не удалось восстановить подключение: ${rollbackError.message}`);
     }
-    await applyConfig().catch((e) => send('error', { message: e.message }));
-  } else {
-    prepareGeo();
-    core.writeConfig(currentConfigYaml());
+    broadcast();
+    throw error;
   }
   if (partial.launchAtLogin !== undefined) syncLoginItem(next.launchAtLogin);
   if (partial.autoUpdateApp === true && !before.autoUpdateApp) updater.check().catch(() => {});
@@ -1173,8 +1210,9 @@ function registerIpc() {
   handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : updateProfile(id)));
   handle('profile:updateAll', updateAllProfiles);
   handle('profile:scan', scanSubscriptions);
-  handle('profile:remove', async (id) => {
+  handle('profile:remove', (id) => serial(async () => {
     if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
+    if (core.running && store.data.profiles.length === 1 && store.data.profiles[0].id === id) await disconnectNow();
     store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
     if (store.data.activeProfileId === id || (store.data.activeProfileId === MERGED && store.data.profiles.length < 2)) {
       store.data.activeProfileId = store.data.profiles[0]?.id || null;
@@ -1184,7 +1222,7 @@ function registerIpc() {
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
-  });
+  }));
   handle('profile:select', selectProfile);
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
@@ -1557,10 +1595,10 @@ function openUpdatePage() {
 /** Отключает VPN (чтобы не остался системный прокси), запускает тихую установку и закрывает Halo. */
 async function installUpdate() {
   if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
-  if (connected || proxySetByUs) await disconnect().catch(() => {});
   quitting = true;
   try {
-    updater.launchInstaller();
+    await disconnect();
+    await updater.launchInstaller();
   } catch (error) {
     quitting = false;
     throw error;
@@ -1591,7 +1629,7 @@ app.whenReady().then(async () => {
     corePath: coreBin(),
     secretFile: path.join(app.getPath('userData'), 'service.key'),
   });
-  core = new Core({ binPath: coreBin(), workDir: path.join(app.getPath('userData'), 'core'), service });
+  core = new Core({ binPath: coreBin(), workDir: path.join(app.getPath('userData'), 'core'), service: process.platform === 'win32' ? service : null });
   core.on('traffic', (t) => send('traffic', t));
   core.on('log', (l) => send('log', l));
   core.on('exit', ({ reason }) => {
@@ -1667,7 +1705,7 @@ app.whenReady().then(async () => {
 app.on('before-quit', (e) => {
   if (quitting) return;
   quitting = true;
-  if (connected || proxySetByUs) {
+  if (core) {
     e.preventDefault();
     // Не даём зависшему ядру или службе держать Halo открытым бесконечно.
     const timeout = new Promise((resolve) => setTimeout(resolve, 8000));

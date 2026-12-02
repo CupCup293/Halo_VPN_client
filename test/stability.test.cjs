@@ -17,7 +17,7 @@ function fakeDat(codes) {
     const entry = Buffer.concat([Buffer.from([0x0a, name.length]), name]);
     return Buffer.concat([Buffer.from([0x0a, entry.length]), entry]);
   });
-  return Buffer.concat([...parts, Buffer.alloc(2048)]);
+  return Buffer.concat([...parts, Buffer.from([0x12, 0x80, 0x10]), Buffer.alloc(2048)]);
 }
 
 test('«Все подписки» появляются только при двух подписках и складывают остаток', () => {
@@ -60,6 +60,11 @@ test('гео-базы: недоступное зеркало пропускае�
 
   // База без российских категорий не заменяет рабочую.
   const before = fs.readFileSync(path.join(dir, 'GeoIP.dat'));
+  const truncated = good.geoip.subarray(0, good.geoip.length - 1);
+  await assert.rejects(updateGeo(dir, async () => new Response(truncated)), /Не удалось обновить GeoIP\.dat/);
+  await assert.rejects(updateGeo(dir, async () => new Response(good.geoip, {
+    headers: { 'content-length': String(301 * 1024 * 1024) },
+  })), /неожиданный размер файла/);
   await assert.rejects(updateGeo(dir, async () => new Response(fakeDat(['cn', 'us']))), /Не удалось обновить GeoIP\.dat/);
   assert.deepEqual(fs.readFileSync(path.join(dir, 'GeoIP.dat')), before);
   assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.download')), []);

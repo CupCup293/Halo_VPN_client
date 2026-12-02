@@ -27,11 +27,14 @@ test('подписка: служебные типы и ssh отбрасываю�
     '  - {name: "ключ", type: ssh, server: x, port: 22, private-key: "C:/Users/me/.ssh/id_rsa"}',
     '  - {name: "прямо", type: direct}',
     '  - {name: "без сервера", type: vless, port: 443}',
-    '  - {name: "ok\\nстрока", type: SS, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: p}',
+    '  - {name: "неверный порт", type: ss, server: example.org, port: 65536}',
+    '  - {name: "нет порта", type: ss, server: example.org}',
+    '  - {name: "ok\\nстрока", type: SS, server: 1.1.1.1, port: "443", cipher: aes-128-gcm, password: p}',
   ].join('\n'));
   assert.equal(proxies.length, 1);
   assert.equal(proxies[0].type, 'ss');
   assert.equal(proxies[0].name, 'ok строка');
+  assert.equal(proxies[0].port, 443);
 });
 
 test('подписка: слишком большой ответ не читается целиком', async () => {

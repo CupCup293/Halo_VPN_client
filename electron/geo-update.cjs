@@ -4,6 +4,9 @@
 // заменяет файлы. Пока свежей базы нет, работает база, вшитая в программу (resources/geo).
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const { readCodes, REQUIRED } = require('./geodata.cjs');
 
 const REPO = 'runetfreedom/russia-v2ray-rules-dat';
@@ -40,6 +43,12 @@ function valid(file, kind) {
   return !!codes && REQUIRED[kind].every((code) => codes.has(code));
 }
 
+async function digest(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
 /**
  * Скачивает обе базы в dir. fetchImpl — fetch (через VPN или напрямую).
  * Возвращает { updated: ['GeoIP.dat', …] }; если ни одно зеркало не дало корректную базу — ошибка.
@@ -56,11 +65,19 @@ async function updateGeo(dir, fetchImpl = fetch) {
       try {
         const res = await fetchImpl(url, { signal: AbortSignal.timeout(TIMEOUT), cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = Buffer.from(await res.arrayBuffer());
-        if (data.length < 1024 || data.length > MAX_SIZE) throw new Error('неожиданный размер файла');
-        fs.writeFileSync(tmp, data);
+        if (!res.body || Number(res.headers.get('content-length')) > MAX_SIZE) throw new Error('неожиданный размер файла');
+        let size = 0;
+        const limit = new Transform({
+          transform(chunk, _encoding, done) {
+            size += chunk.length;
+            if (size > MAX_SIZE) return done(new Error('неожиданный размер файла'));
+            done(null, chunk);
+          },
+        });
+        await pipeline(Readable.fromWeb(res.body), limit, fs.createWriteStream(tmp));
+        if (size < 1024) throw new Error('неожиданный размер файла');
         if (!valid(tmp, kind)) throw new Error('в базе нет российских категорий');
-        const same = fs.existsSync(target) && fs.statSync(target).size === data.length && fs.readFileSync(target).equals(data);
+        const same = fs.existsSync(target) && fs.statSync(target).size === size && await digest(target) === await digest(tmp);
         if (same) fs.rmSync(tmp, { force: true });
         else {
           fs.renameSync(tmp, target);

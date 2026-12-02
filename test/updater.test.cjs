@@ -88,6 +88,15 @@ test('проверка, загрузка со сверкой SHA-256 и отка
   await assert.rejects(broken.download(), /контрольная сумма не совпала/);
   assert.equal(broken.state.status, 'error');
   assert.deepEqual(fs.readdirSync(broken.downloadDir), []);
+
+  const blocked = new Updater({ currentVersion: '1.6.0', repo: 'o/r',
+    downloadDir: broken.downloadDir, getFetch: fakeFetch(routes), canInstall: true });
+  fs.mkdirSync(path.join(blocked.downloadDir, 'Halo-Setup-2.0.0.exe.part'));
+  await blocked.check();
+  await assert.rejects(blocked.download(), /Не удалось скачать обновление.*(?:EISDIR|EPERM|EACCES)/);
+  assert.equal(blocked.state.status, 'error');
+
+  await assert.rejects(updater.launchInstaller(), /spawn/);
 });
 
 test('та же версия — обновлений нет; без установщика — только страница релиза', async () => {
@@ -135,4 +144,17 @@ test('повреждённый файл настроек сохраняется 
   assert.deepEqual(repaired.data.appRules, []);
   assert.equal(repaired.data.settings.mode, 'global');
   assert.equal(repaired.data.settings.autoUpdateApp, true);
+
+  fs.writeFileSync(path.join(dir, 'halo-state.json'), JSON.stringify({
+    activeProfileId: 'missing',
+    profiles: [null, { id: 'broken', proxies: null }, { id: 'good', proxies: [null, { name: 'server' }] }],
+    appRules: [null, { process: 'app.exe', action: 'vpn' }],
+    settings: { mode: 'global' },
+  }));
+  const partial = new Store(dir);
+  assert.equal(partial.recovered, null);
+  assert.equal(partial.activeProfile.id, 'good');
+  assert.deepEqual(partial.activeProfile.proxies, [{ name: 'server' }]);
+  assert.deepEqual(partial.data.appRules, [{ process: 'app.exe', action: 'vpn' }]);
+  assert.equal(partial.data.settings.mode, 'global');
 });

@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { ServiceClient, SERVICE_VERSION, PIPE } = require('../electron/service.cjs');
 const { Core } = require('../electron/core.cjs');
+const { freePort } = require('../electron/network-diagnostics.cjs');
 
 const root = path.join(__dirname, '..');
 const serviceExe = path.join(root, 'resources', 'service', 'halo-service.exe');
@@ -49,11 +50,32 @@ test('клиент службы шлёт секрет и разбирает от
     assert.ok(secret.length >= 32);
     assert.equal(seen[0].secret, secret);
     await assert.rejects(client.request('boom'), /плохо/);
+    const unwritable = new ServiceClient({ exePath: '', corePath: '', secretFile: dir, pipe });
+    await assert.rejects(unwritable.request('status'), /EISDIR|EPERM|EACCES/);
   } finally {
     server.close();
   }
   const absent = new ServiceClient({ exePath: '', corePath: '', secretFile: path.join(dir, 'service.key'), pipe: pipeName() });
   assert.equal(await absent.ready(), false);
+});
+
+test('ошибка запуска локального ядра возвращается вызывающему коду', async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binPath = path.join(dir, 'invalid-core.exe');
+  fs.writeFileSync(binPath, 'not an executable');
+  const core = new Core({ binPath, workDir: dir });
+  core.controller.port = await freePort();
+  core.writeConfig('mode: direct\n');
+  await assert.rejects(core.start(), /spawn/);
+  assert.equal(core.running, false);
+});
+
+test('порт системного прокси проверяется перед подключением', async (t) => {
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  await assert.rejects(freePort(server.address().port), { code: 'EADDRINUSE' });
 });
 
 test('ядро через службу: запуск, логи, остановка и падение', async () => {

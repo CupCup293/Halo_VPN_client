@@ -85,6 +85,19 @@ async function isAdmin() {
   }
 }
 
+async function hasLinuxTunCapability(executable) {
+  if (process.platform !== 'linux') return false;
+  try {
+    const output = await run('getcap', [executable], 3000);
+    return output.trim().slice(executable.length).trim().split(/\s+/).some((entry) => {
+      const match = /^([a-z_,]+)=([eip]+)$/.exec(entry);
+      return match && match[1].split(',').includes('cap_net_admin') && match[2].includes('e') && match[2].includes('p');
+    });
+  } catch {
+    return false;
+  }
+}
+
 function relaunchAsAdmin(exePath, args) {
   const argList = args.length ? `-ArgumentList '${args.join(' ').replaceAll("'", "''")}'` : '';
   return run('powershell', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ${argList} -Verb RunAs -WindowStyle Hidden -ErrorAction Stop`]);
@@ -240,4 +253,4 @@ async function currentUplinks() {
   return bestUplinks(await currentAdapters());
 }
 
-module.exports = { setLinuxAutostart, setSystemProxy, isAdmin, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };
+module.exports = { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };

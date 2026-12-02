@@ -15,6 +15,7 @@ class Core extends EventEmitter {
     this.configPath = path.join(workDir, 'config.yaml');
     this.controller = { port: 9097, secret: crypto.randomBytes(12).toString('hex') };
     this.proc = null;
+    this.procClosed = null;
     this.remote = null; // { since, timer, failure } — ядро запущено службой
     this.logs = [];
     this.trafficAbort = null;
@@ -61,10 +62,16 @@ class Core extends EventEmitter {
     const out = { failure: '' };
     proc.stdout.on('data', (buf) => this.onOutput(buf, out));
     proc.stderr.on('data', (buf) => this.onOutput(buf, out));
-    proc.on('exit', (code) => {
-      this.proc = null;
-      this.stopTraffic();
-      this.emit('exit', { code, reason: out.failure });
+    proc.on('error', (error) => { out.failure = error.message; });
+    this.procClosed = new Promise((resolve) => {
+      proc.once('close', (code) => {
+        resolve();
+        if (this.proc !== proc) return;
+        this.proc = null;
+        this.procClosed = null;
+        this.stopTraffic();
+        this.emit('exit', { code, reason: out.failure });
+      });
     });
     await this.waitApi(out);
   }
@@ -107,15 +114,19 @@ class Core extends EventEmitter {
 
   // Ждём, пока поднимется API.
   async waitApi(out) {
-    for (let i = 0; i < 60; i++) {
+    const deadline = AbortSignal.timeout(15000);
+    while (!deadline.aborted) {
       if (!this.running) throw new Error(out.failure || 'Ядро завершилось при запуске');
       try {
-        await this.api('GET', '/version');
-        this.startTraffic();
-        return;
+        const response = await this.api('GET', '/version', undefined, deadline);
+        if (this.running && response?.version) {
+          this.startTraffic();
+          return;
+        }
       } catch {
-        await new Promise((r) => setTimeout(r, 250));
+        /* API ещё не готов */
       }
+      if (!deadline.aborted) await new Promise((r) => setTimeout(r, 250));
     }
     await this.stop();
     throw new Error(out.failure || 'Ядро не ответило за 15 секунд');
@@ -124,8 +135,12 @@ class Core extends EventEmitter {
   async stop() {
     this.stopTraffic();
     if (this.proc) {
-      this.proc.kill();
+      const proc = this.proc;
+      const closed = this.procClosed;
       this.proc = null;
+      this.procClosed = null;
+      proc.kill();
+      await closed;
     }
     if (this.remote) {
       clearTimeout(this.remote.timer);
@@ -145,12 +160,12 @@ class Core extends EventEmitter {
     await this.api('PUT', '/configs?force=true', { path: this.configPath });
   }
 
-  async api(method, p, body) {
+  async api(method, p, body, signal = AbortSignal.timeout(20000)) {
     const res = await fetch(`http://127.0.0.1:${this.controller.port}${p}`, {
       method,
       headers: { Authorization: `Bearer ${this.controller.secret}`, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20000),
+      signal,
     });
     if (res.status === 204) return null;
     const text = await res.text();

@@ -48,9 +48,19 @@ class Store {
       }
       // Группы, резервный канал, страна выхода и профили по сетям убраны из интерфейса —
       // их остатки не должны незаметно влиять на маршрут.
-      this.data.appRules = this.data.appRules.map(({ groupId, inheritRoute, fallback, country, returnMode, ...rule }) => rule);
+      this.data.appRules = this.data.appRules
+        .filter((rule) => typeof rule?.process === 'string' && rule.process.trim())
+        .map(({ groupId, inheritRoute, fallback, country, returnMode, ...rule }) => rule);
+      this.data.profiles = this.data.profiles
+        .filter((profile) => typeof profile?.id === 'string' && Array.isArray(profile.proxies))
+        .map((profile) => ({ ...profile, proxies: profile.proxies.filter((proxy) => typeof proxy?.name === 'string') }));
+      this.data.userSites = this.data.userSites.filter((site) => typeof site?.domain === 'string');
+      this.data.routingProfiles = this.data.routingProfiles.filter((profile) => typeof profile?.id === 'string');
       this.data.routingBindings = [];
-      if (this.data.activeProfileId === MERGED && this.data.profiles.length < 2) this.data.activeProfileId = this.data.profiles[0]?.id || null;
+      const active = this.data.activeProfileId;
+      if (!(active === MERGED && this.data.profiles.length >= 2) && !this.data.profiles.some(({ id }) => id === active)) {
+        this.data.activeProfileId = this.data.profiles[0]?.id || null;
+      }
       for (const key of ['temporaryRoutes', 'trafficUsage']) {
         if (!this.data[key] || typeof this.data[key] !== 'object' || Array.isArray(this.data[key])) this.data[key] = {};
       }

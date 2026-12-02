@@ -12,7 +12,7 @@ const REQUIRED = { geoip: ['ru-blocked'], geosite: ['ru-blocked', 'ru-available-
 
 const cache = new Map(); // путь → { mtimeMs, size, codes }
 
-/** Коды категорий из .dat: protobuf { repeated Entry entry = 1 { string code = 1 } }. Читает только заголовки записей. */
+/** Коды категорий из .dat. Повреждённый файл не может подтверждать наличие категорий. */
 function readCodes(file) {
   let st;
   try {
@@ -22,38 +22,50 @@ function readCodes(file) {
   }
   const hit = cache.get(file);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.codes;
-  const codes = new Set();
+  let codes = new Set();
   try {
     const b = fs.readFileSync(file);
     let i = 0;
-    const varint = () => {
+    const varint = (limit) => {
       let x = 0;
       let s = 0;
       let c;
       do {
-        if (i >= b.length) throw new Error('обрыв');
+        if (i >= limit || s > 49) throw new Error('Неверное целое protobuf');
         c = b[i++];
         x += (c & 127) * 2 ** s;
         s += 7;
       } while (c & 128);
+      if (!Number.isSafeInteger(x)) throw new Error('Слишком большое целое protobuf');
       return x;
     };
+    const nextField = (limit) => {
+      const tag = varint(limit);
+      const wire = tag % 8;
+      let size;
+      if (wire === 0) {
+        varint(limit);
+        size = 0;
+      } else if (wire === 2) size = varint(limit);
+      else if (wire === 1) size = 8;
+      else if (wire === 5) size = 4;
+      else throw new Error('Неизвестный тип поля protobuf');
+      if (tag < 8 || size > limit - i) throw new Error('Усечённое поле protobuf');
+      const field = { number: Math.floor(tag / 8), wire, end: i + size, start: i };
+      i = field.end;
+      return field;
+    };
     while (i < b.length) {
-      const tag = varint();
-      const len = varint();
-      const end = i + len;
-      if (end > b.length) break; // недокачанный файл — что успели прочитать
-      if (tag >> 3 === 1) {
-        const t2 = varint();
-        if (t2 >> 3 === 1) {
-          const l = varint();
-          codes.add(b.subarray(i, i + l).toString('utf8').toLowerCase());
-        }
+      const entry = nextField(b.length);
+      if (entry.number !== 1 || entry.wire !== 2) continue;
+      i = entry.start;
+      while (i < entry.end) {
+        const field = nextField(entry.end);
+        if (field.number === 1 && field.wire === 2) codes.add(b.toString('utf8', field.start, field.end).toLowerCase());
       }
-      i = end;
     }
   } catch {
-    /* битый файл — вернём, что прочитали */
+    codes = null;
   }
   cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, codes });
   return codes;
