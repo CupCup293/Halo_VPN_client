@@ -137,7 +137,11 @@ export function Home() {
                     <span className="hero-node-name">{currentNode ? cleanName(currentNode) : 'Авто · лучший'}</span>
                     {currentNode && delays[currentNode] ? <span className={`mono ${delayClass(delays[currentNode])}`}>{delays[currentNode]} мс</span> : null}
                   </div>
-                  <p className="muted">{node ? protocolLabel(node) : `${profile.nodes.length} узлов в подписке`}</p>
+                  <p className="muted">
+                    {state.connected && s.smartReserve && currentNode && state.selectedNode && state.selectedNode !== 'Авто · лучший' && currentNode !== state.selectedNode
+                      ? `Резервный узел · основной ${cleanName(state.selectedNode)}`
+                      : node ? protocolLabel(node) : `${profile.nodes.length} узлов в подписке`}
+                  </p>
                   <div className="hero-actions">
                     {state.profiles.length > 1 ? (
                       <label className="select-btn" title="Подписка">

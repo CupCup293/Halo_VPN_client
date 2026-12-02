@@ -19,6 +19,70 @@ const DURATIONS = [
   { value: 'process', label: 'До закрытия' },
 ];
 
+const regionLabels = new Intl.DisplayNames('ru', { type: 'region' });
+const regions = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW')
+  .split(' ').map((code) => ({ code, label: regionLabels.of(code) || code }))
+  .sort((a, b) => a.label.localeCompare(b.label, 'ru'));
+
+function ExitPicker({ rule, state }: { rule: AppRule; state: State }) {
+  const { run } = useHalo();
+  const savedMode = rule.vpnExit?.mode || 'main';
+  const [mode, setMode] = useState<'main' | 'country' | 'node'>(savedMode);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setMode(savedMode); }, [savedMode, rule.process]);
+  const selected = rule.vpnExit;
+  const decision = state.decisions?.[rule.process.toLowerCase()];
+  const profile = state.profiles.find((item) => item.id === state.activeProfileId);
+  const node = selected?.mode === 'node' && selected.profileId === profile?.id ? selected.name : '';
+  const actual = state.mainExit || state.selectedNode;
+  const save = async (next: typeof mode, value?: string) => {
+    setBusy(true);
+    try {
+      const ok = await run<boolean>('apps:exit:set', rule.process, next, value);
+      if (!ok) setMode(savedMode);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const hint = mode === 'main'
+    ? actual ? `Основной узел Halo — ${actual}` : 'Автоматический выбор основного узла Halo'
+    : rule.killSwitch ? 'Для отдельного выхода выключите системный Kill Switch этого приложения.'
+    : !state.settings.tun ? 'Для отдельного выхода включите TUN в настройках Halo.'
+    : !state.connected ? 'Выход будет применён после подключения Halo.'
+    : selected?.mode !== mode ? 'Выберите значение, чтобы применить маршрут.'
+    : decision?.ip && decision.country ? `${regionLabels.of(decision.country)} · ${decision.ip} · ${decision.vpnNode}`
+    : decision?.reason || decision?.vpnNode || 'Проверяем адрес выхода…';
+  return (
+    <div className="rule-panel-row">
+      <div className="grow col">
+        <span className="setting-title">Выход VPN</span>
+        <span className="muted">{hint}</span>
+      </div>
+      <select className="field rule-exit-select" aria-label="Выход VPN" value={mode} disabled={busy} onChange={(event) => {
+        const next = event.target.value as typeof mode;
+        setMode(next);
+        if (next === 'main') void save('main');
+      }}>
+        <option value="main">Основное подключение</option>
+        <option value="country" disabled={Boolean(rule.killSwitch)}>Страна</option>
+        <option value="node" disabled={Boolean(rule.killSwitch)}>Конкретный сервер</option>
+      </select>
+      {mode === 'country' && (
+        <select className="field rule-exit-select" aria-label="Страна выхода" value={selected?.mode === 'country' ? selected.country : ''} disabled={busy} onChange={(event) => void save('country', event.target.value)}>
+          <option value="" disabled>Выберите страну</option>
+          {regions.map(({ code, label }) => <option value={code} key={code}>{label}</option>)}
+        </select>
+      )}
+      {mode === 'node' && (
+        <select className="field rule-exit-select" aria-label="Сервер выхода" value={node} disabled={busy || !profile?.nodes.length} onChange={(event) => void save('node', event.target.value)}>
+          <option value="" disabled>{profile?.nodes.length ? 'Выберите сервер' : 'В подписке нет серверов'}</option>
+          {profile?.nodes.map(({ name }) => <option value={name} key={name}>{name}</option>)}
+        </select>
+      )}
+    </div>
+  );
+}
+
 export function RulePanel({ rule, state, route, wifi }: { rule: AppRule; state: State; route: RouteObservation | null; wifi: WifiNetwork | null | undefined }) {
   const { run } = useHalo();
   const [duration, setDuration] = useState('30');
@@ -78,6 +142,8 @@ export function RulePanel({ rule, state, route, wifi }: { rule: AppRule; state: 
         )}
       </div>
 
+      {state.platform === 'win32' && <ExitPicker rule={rule} state={state} />}
+
       <div className="rule-panel-row">
         <div className="grow col">
           <span className="setting-title">Kill Switch по сети</span>
@@ -105,7 +171,7 @@ export function RulePanel({ rule, state, route, wifi }: { rule: AppRule; state: 
               <span className="muted">Укажите в приложении прокси 127.0.0.1:{state.killSwitchPort} (HTTP или SOCKS5).</span>
             )}
           </div>
-          <Toggle on={armed} disabled={firewallBusy || !rule.path || (!armed && (rule.action !== 'vpn' || Boolean(rule.trustedWifi)))} onChange={switching} />
+          <Toggle on={armed} disabled={firewallBusy || !rule.path || (!armed && (rule.action !== 'vpn' || Boolean(rule.trustedWifi || rule.vpnExit)))} onChange={switching} />
         </div>
       )}
 

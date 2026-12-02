@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const { once } = require('node:events');
+const { setTimeout: wait } = require('node:timers/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { mergedSubscription, MERGED } = require('../electron/subscription-pool.cjs');
@@ -12,6 +13,7 @@ const geodata = require('../electron/geodata.cjs');
 const { buildConfig, toYaml } = require('../electron/config.cjs');
 const { Core } = require('../electron/core.cjs');
 const { freePort } = require('../electron/network-diagnostics.cjs');
+const { mainSelection } = require('../electron/exit-routing.cjs');
 
 /** Минимальный .dat: repeated Entry { string code = 1 } — ровно то, что читает geodata.readCodes. */
 function fakeDat(codes) {
@@ -86,6 +88,92 @@ const root = path.join(__dirname, '..');
 const bin = process.platform === 'win32' ? path.join(root, 'resources', 'core', 'mihomo.exe') : path.join(root, 'resources', 'core-linux', 'mihomo');
 const geoDir = path.join(root, 'resources', 'geo');
 const runnable = fs.existsSync(bin) && fs.existsSync(path.join(geoDir, 'GeoSite.dat')) && (process.platform === 'win32' || process.platform === 'linux');
+
+test('mihomo переключает основной узел и независимо тестирует два выхода', {
+  skip: !runnable && 'нет ядра или гео-баз',
+  timeout: 25000,
+}, async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-exit-reserve-'));
+  for (const name of ['GeoIP.dat', 'GeoSite.dat']) fs.copyFileSync(path.join(geoDir, name), path.join(work, name));
+  const endpoints = [];
+  async function provider(name, sample) {
+    const sockets = new Set();
+    const server = http.createServer();
+    server.on('connect', (_req, socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.on('error', () => {});
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', (bytes) => {
+        if (bytes.toString().split(' ')[1] === '/health') {
+          socket.end('HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n');
+        } else socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${Buffer.byteLength(sample)}\r\nConnection: close\r\n\r\n${sample}`);
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const close = async () => {
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise((resolve) => server.close(resolve));
+    };
+    endpoints.push(close);
+    return { close, proxy: { name, type: 'http', server: '127.0.0.1', port: server.address().port } };
+  }
+  const core = new Core({ binPath: bin, workDir: work });
+  try {
+    const first = await provider('Primary', '{"ip":"203.0.113.1","country":"FI"}');
+    const second = await provider('Reserve', '{"ip":"203.0.113.2","country":"DE"}');
+    core.controller.port = await freePort();
+    const port = await freePort();
+    const exitPorts = [await freePort(), await freePort()];
+    const cfg = buildConfig({ proxies: [first.proxy, second.proxy], selectedNode: 'Primary',
+      settings: { mixedPort: port, mode: 'global' }, controller: core.controller, exitPorts });
+    for (const group of cfg['proxy-groups'].filter(({ url }) => url)) {
+      group.url = 'http://127.0.0.1:9/health';
+      group.interval = 1;
+      group.timeout = 1000;
+    }
+    cfg.rules = ['MATCH,VPN'];
+    cfg.dns.enable = false;
+    core.writeConfig(toYaml(cfg));
+    await core.start();
+    function request(localPort, auth) {
+      return new Promise((resolve, reject) => {
+        const req = http.get({
+          host: '127.0.0.1', port: localPort, path: 'http://127.0.0.1:9/ip', agent: false,
+          headers: { Host: '127.0.0.1:9', ...(auth ? { 'Proxy-Authorization': `Basic ${Buffer.from(auth).toString('base64')}` } : {}) },
+        }, (response) => {
+          let body = '';
+          response.setEncoding('utf8');
+          response.on('data', (chunk) => { body += chunk; });
+          response.on('end', () => { try { resolve(JSON.parse(body)); } catch (error) { reject(error); } });
+          response.on('error', reject);
+        });
+        req.on('error', reject);
+        req.setTimeout(2500, () => req.destroy(new Error('прокси не ответил')));
+      });
+    }
+    const auth = `halo-check:${core.controller.secret}`;
+    const result = await Promise.all(cfg.listeners.map(async (listener, index) => {
+      await core.api('PUT', `/proxies/${encodeURIComponent(listener.proxy)}`, { name: index === 0 ? 'Primary' : 'Reserve' });
+      return request(listener.port, auth);
+    }));
+    assert.deepEqual(result.map(({ country }) => country), ['FI', 'DE']);
+    assert.equal((await request(port)).country, 'FI');
+    await first.close();
+    let active;
+    for (let i = 0; i < 35; i++) {
+      active = mainSelection((await core.api('GET', '/proxies')).proxies);
+      if (active === 'Reserve') break;
+      await wait(200);
+    }
+    assert.equal(active, 'Reserve');
+    assert.equal((await request(port)).country, 'DE');
+  } finally {
+    await core.stop();
+    await Promise.all(endpoints.map((close) => close()));
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
 
 test('локальный прокси Kill Switch идёт через узел и прекращает доступ при остановке и сбое ядра', {
   skip: !runnable && 'нет ядра или гео-баз',

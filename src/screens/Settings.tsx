@@ -26,6 +26,9 @@ export function Settings() {
               <Toggle on={s.tun} onChange={(tun) => set({ tun })} />
             </Row>
             {windows && <ServiceRow />}
+            <Row title="Умный резерв" hint="Если выбранный сервер недоступен, новые соединения пойдут через рабочий VPN-узел">
+              <Toggle on={s.smartReserve} onChange={(smartReserve) => set({ smartReserve })} />
+            </Row>
             <Row title="Системный прокси" hint="Для браузеров и приложений">
               <Toggle on={s.systemProxy} onChange={(systemProxy) => set({ systemProxy })} />
             </Row>

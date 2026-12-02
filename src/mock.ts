@@ -61,6 +61,7 @@ export function installMock() {
       autoUpdateLists: true,
       launchAtLogin: true,
       autoConnect: true,
+      smartReserve: true,
       startHidden: true,
       updateSubsHours: 12,
       updateViaProxy: false,
@@ -76,6 +77,7 @@ export function installMock() {
     categories: { rkn: 'Реестр РКН', youtube: 'YouTube', meta: 'Instagram · Facebook', twitter: 'X (Twitter)', ai: 'AI-сервисы', discord: 'Discord', telegram: 'Telegram', spotify: 'Spotify', torrents: 'Торрент-трекеры' },
     connected: true,
     connectedAt: Date.now() - 8077e3,
+    platform: 'win32',
     coreVersion: 'mihomo 1.19',
     version: '1.6.0',
     update: { status: 'available', current: '1.6.0', latest: '1.7.0', canInstall: true, notes: '— Демо-релиз\n— Исправления', checkedAt: Date.now() },
@@ -151,6 +153,17 @@ export function installMock() {
           return undefined as T;
         case 'apps:probe':
           throw new Error('Для проверки выхода запустите Halo VPN для Windows');
+        case 'apps:exit:set': {
+          const [process, mode, value] = args as [string, 'main' | 'country' | 'node', string];
+          const { activeProfileId } = state;
+          set({ appRules: state.appRules.map((rule) => {
+            if (rule.process !== process) return rule;
+            if (mode === 'country') return { ...rule, action: 'vpn', vpnExit: { mode, country: value } };
+            if (mode === 'node' && activeProfileId) return { ...rule, action: 'vpn', vpnExit: { mode, name: value, profileId: activeProfileId } };
+            return { ...rule, vpnExit: undefined };
+          }) });
+          return true as T;
+        }
         case 'apps:rule': {
           const { action, trust, ...rule } = args[0] as Omit<State['appRules'][number], 'action'> & {
             action: State['appRules'][number]['action'] | null;

@@ -112,9 +112,10 @@ test('привязка к сетевой карте, когда рядом чу�
   assert.equal(buildConfig({ proxies: [], settings: {}, controller: { port: 1, secret: 'x' } })['interface-name'], undefined);
 });
 
-test('«Авто · лучший» перепроверяет задержку каждые 30 секунд', () => {
+test('«Авто · лучший» перепроверяет задержку чаще с умным резервом', () => {
   const cfg = buildConfig({ proxies: [{ name: 'A', type: 'ss', server: 's', port: 1, cipher: 'aes-128-gcm', password: 'p' }], settings: {}, controller: { port: 1, secret: 'x' } });
-  assert.equal(cfg['proxy-groups'][1].interval, 30);
+  assert.equal(cfg['proxy-groups'][1].interval, 15);
+  assert.equal(cfg['proxy-groups'][1]['max-failed-times'], 2);
 });
 
 test('резервный listen для Kill Switch доступен только на loopback и закреплён за VPN даже в прямом режиме', () => {
@@ -148,6 +149,30 @@ test('предпочтительная российская подписка н�
 test('адреса серверов резолвятся только через DoH', () => {
   const cfg = buildConfig({ proxies: [], settings: {}, controller: { port: 1, secret: 'x' } });
   assert.ok(cfg.dns['proxy-server-nameserver'].every((s) => s.startsWith('https://')));
+});
+
+test('ручной основной узел имеет VPN-резерв, а конкретные выходы приложений изолированы', () => {
+  const proxies = ['Первый', 'Второй', '🇷🇺 Москва'].map((name) => ({ name }));
+  const config = buildConfig({
+    proxies, selectedNode: 'Первый', controller: { port: 1, secret: 'x' }, exitPorts: [13001, 13002],
+    routingRules: [
+      { process: 'a.exe', action: 'vpn', vpnNode: 'Первый' },
+      { process: 'b.exe', action: 'vpn', vpnNode: 'Второй' },
+      { process: 'c.exe', action: 'vpn', vpnNode: 'Удалённый' },
+    ],
+  });
+  const groups = config['proxy-groups'];
+  const fallback = groups.find((group) => group.type === 'fallback');
+  assert.deepEqual(fallback.proxies, ['Первый', 'Второй']);
+  assert.equal(groups[0].proxies[0], fallback.name);
+  for (const process of ['a.exe', 'b.exe']) {
+    const target = config.rules.find((rule) => rule.startsWith(`PROCESS-NAME,${process},`)).split(',')[2];
+    assert.deepEqual(groups.find(({ name }) => name === target).proxies, [process === 'a.exe' ? 'Первый' : 'Второй']);
+  }
+  assert.ok(config.rules.includes('PROCESS-NAME,c.exe,REJECT'));
+  assert.equal(config.listeners.length, 2);
+  assert.ok(config.listeners.every((listener) => listener.listen === '127.0.0.1' && listener.users[0].password === 'x'));
+  assert.ok(!buildConfig({ proxies, selectedNode: 'Первый', settings: { smartReserve: false }, controller: { port: 1, secret: 'x' } })['proxy-groups'].some((group) => group.type === 'fallback'));
 });
 
 test('автовыбор не берёт узлы с выходом в России', () => {

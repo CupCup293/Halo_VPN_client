@@ -1,6 +1,7 @@
 const ROUTES = ['wifi', 'ethernet', 'vpn'];
 const RETURN_DELAY = 15000;
 const COUNTRY_TTL = 30000;
+const { chooseCountryExit, freshExit } = require('./exit-routing.cjs');
 
 function routeKey(action, adapterId) {
   return adapterId && action !== 'vpn' ? `${action}:${adapterId}` : action;
@@ -10,6 +11,25 @@ function evaluateRule(rule, context, previous, now = Date.now()) {
   if (rule.policyBlocked) return { action: 'block', reason: 'Ограничения профиля и приложения несовместимы' };
   if (rule.trustedWifi && rule.trustedWifi.id !== context.trustedWifiId) {
     return { action: 'block', reason: 'Доверенная сеть недоступна' };
+  }
+  if (rule.vpnExit && rule.action === 'vpn') {
+    const nodes = context.vpnNodes || new Set();
+    if (rule.vpnExit.mode === 'node') {
+      if (rule.vpnExit.profileId !== context.profileId || !nodes.has(rule.vpnExit.name)) {
+        return { action: 'block', reason: 'Выбранный сервер недоступен в текущей подписке' };
+      }
+      return { action: 'vpn', vpnNode: rule.vpnExit.name };
+    }
+    if (rule.vpnExit.mode === 'country') {
+      const { country } = rule.vpnExit;
+      const name = chooseCountryExit(nodes, context.exits, country, previous?.vpnNode, now);
+      if (!name) {
+        const checkedAll = nodes.size > 0 && [...nodes].every((node) => context.exits?.has(node));
+        return { action: 'block', country, reason: checkedAll ? 'Подтверждённого выхода в этой стране пока нет' : 'Ищем сервер с подтверждённой страной выхода' };
+      }
+      const { ip, checkedAt } = freshExit(context.exits, name, country, now);
+      return { action: 'vpn', vpnNode: name, country, ip, checkedAt };
+    }
   }
   if (!rule.fallback && !rule.country) {
     if ((rule.action === 'wifi' || rule.action === 'ethernet') && !context.available.has(routeKey(rule.action, rule.adapterId))) {

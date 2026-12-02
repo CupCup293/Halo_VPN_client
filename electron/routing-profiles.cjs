@@ -70,8 +70,16 @@ function readSnapshot(raw) {
     if (item.adapterId && (typeof item.adapterId !== 'string' || !ADAPTER.test(item.adapterId))) throw new Error('Некорректный адаптер');
     const exePath = typeof item.path === 'string' && /^[a-z]:\\[^"\r\n]+\.exe$/i.test(item.path)
       && path.win32.basename(item.path).toLowerCase() === item.process.toLowerCase() ? item.path : undefined;
+    let vpnExit;
+    if (item.vpnExit?.mode === 'country' && /^[A-Z]{2}$/.test(item.vpnExit.country)) {
+      vpnExit = { mode: 'country', country: item.vpnExit.country };
+    } else if (item.vpnExit?.mode === 'node' && typeof item.vpnExit.name === 'string' && item.vpnExit.name.length <= 500
+      && typeof item.vpnExit.profileId === 'string' && item.vpnExit.profileId.length <= 100) {
+      vpnExit = { mode: 'node', name: item.vpnExit.name, profileId: item.vpnExit.profileId };
+    } else if (item.vpnExit) throw new Error('Некорректный выход VPN');
     return {
       ...policy(item), process: item.process, path: exePath,
+      vpnExit,
       adapterId: item.adapterId || undefined,
       fallback: (item.fallback === 'block' || ROUTES.includes(item.fallback)) && item.fallback !== item.action ? item.fallback : undefined,
       returnMode: item.returnMode === 'manual' ? 'manual' : 'automatic',

@@ -307,6 +307,7 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .rule-panel-row:last-child { border-bottom: 0; }
 .rule-panel-row > .grow { min-width: 220px; flex-basis: 220px; gap: 2px; }
 .rule-panel-row .muted { font-size: 13px; }
+.rule-exit-select { min-width: 150px; max-width: min(240px, 100%); color: var(--text); }
 .route-pill { padding: 5px 11px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--card); border: 1px solid var(--line); color: var(--text); white-space: nowrap; }
 .route-pill.vpn { background: var(--accent-deep); border-color: #2a3466; color: var(--accent-2); }
 .route-pill.block { background: rgba(255, 140, 90, 0.1); border-color: rgba(255, 140, 90, 0.3); color: var(--orange, #ff9a6a); }

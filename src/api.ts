@@ -3,10 +3,15 @@
 export type Mode = 'blocked' | 'except-ru' | 'global' | 'direct';
 export type AppAction = 'vpn' | 'rules' | 'direct' | 'block' | 'wifi' | 'ethernet';
 export type NetworkRoute = 'vpn' | 'wifi' | 'ethernet';
+export type AppVpnExit = { mode: 'country'; country: string } | { mode: 'node'; name: string; profileId: string };
 export interface RouteDecision {
   action: AppAction;
   reason?: string;
   reserve?: boolean;
+  vpnNode?: string;
+  country?: string;
+  ip?: string;
+  checkedAt?: number;
 }
 
 export interface WifiNetwork {
@@ -54,6 +59,7 @@ export interface Settings {
   autoUpdateLists: boolean;
   launchAtLogin: boolean;
   autoConnect: boolean;
+  smartReserve: boolean;
   startHidden: boolean;
   updateSubsHours: number;
   updateViaProxy: boolean;
@@ -90,6 +96,7 @@ export interface AppRule {
   icon?: string;
   path?: string;
   killSwitch?: boolean;
+  vpnExit?: AppVpnExit;
   trustedWifi?: Pick<WifiNetwork, 'id' | 'name'>;
   adapterId?: string;
   routeUpdatedAt?: number;
@@ -148,6 +155,7 @@ export interface State {
   activeProfileId: string | null;
   /** Сервер, выбранный для активной подписки (в том числе до подключения). */
   selectedNode?: string | null;
+  mainExit?: string | null;
   settings: Settings;
   appRules: AppRule[];
   userSites: UserSite[];

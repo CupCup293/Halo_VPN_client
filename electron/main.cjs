@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
-const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
+const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
+const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
 const { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
@@ -60,6 +61,9 @@ let uplinks = {};
 let adapters = [];
 let appliedConfig;
 let probePorts = {};
+let exitPorts = [];
+let exitCatalog = null;
+let exitRun = null;
 let activeObservations = new Map();
 const appObservations = new Map();
 let decisions = {};
@@ -98,6 +102,7 @@ function publicState() {
     })),
     activeProfileId: d.activeProfileId,
     selectedNode: selectedNodeFor(store.activeProfile),
+    mainExit: currentNode,
     settings: d.settings,
     appRules: d.appRules,
     userSites: d.userSites,
@@ -135,19 +140,33 @@ function selectedNodeFor(profile) {
 
 async function applySelectedNode() {
   if (!core.running) return;
-  const name = selectedNodeFor(store.activeProfile) || AUTO;
+  const selected = selectedNodeFor(store.activeProfile) || AUTO;
+  const name = appliedConfig?.['proxy-groups'].some((group) => group.name === MAIN_RESERVE) ? MAIN_RESERVE : selected;
   await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
-  currentNode = name;
+  currentNode = await getVpnExit().catch(() => null);
 }
 
-async function selectNode(name) {
+function selectNode(name) {
+  return serial(() => selectNodeNow(name));
+}
+
+async function selectNodeNow(name) {
   const profile = store.activeProfile;
   if (!profile) throw new Error('Сначала добавьте подписку');
   if (name !== AUTO && !profile.proxies.some((p) => p.name === name)) throw new Error('Сервер не найден в подписке');
-  if (core.running) await core.api('PUT', `/proxies/${encodeURIComponent(VPN)}`, { name });
+  const previous = store.data.selectedNode;
   store.data.selectedNode = { profileId: profile.id, name };
-  store.save();
-  currentNode = core.running ? name : null;
+  try {
+    if (core.running) {
+      if (store.data.settings.smartReserve) await applyConfig();
+      else await applySelectedNode();
+    }
+    store.save();
+  } catch (error) {
+    store.data.selectedNode = previous;
+    if (core.running) await applyConfig().catch(() => {});
+    throw error;
+  }
   broadcast();
   if (core.running && name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
 }
@@ -160,13 +179,15 @@ function broadcast() {
 function currentConfig() {
   const profile = store.activeProfile;
   const appRules = store.data.appRules;
-  const context = routingContext();
+  const context = routingContext(profile);
+  const rules = effectiveRules(store.data);
   return withAvailableGeo(buildConfig({
       proxies: profile ? profile.proxies : [],
       preferredSubscription: profile?.id === MERGED ? preferredSubscription : null,
+      selectedNode: selectedNodeFor(profile),
       settings: store.data.settings,
       appRules,
-      routingRules: effectiveRules(store.data).map((rule) => {
+      routingRules: rules.map((rule) => {
         const decision = evaluateRule(rule, context, decisions[rule.process.toLowerCase()]);
         return { ...rule, action: decision.action, adapterId: decision.adapterId, vpnNode: decision.vpnNode,
           policyBlocked: decision.action === 'block' && Boolean(decision.reason) };
@@ -177,6 +198,7 @@ function currentConfig() {
       uplinks,
       adapters,
       probePorts,
+      exitPorts: rules.some((rule) => rule.action === 'vpn' && rule.vpnExit?.mode === 'country') ? exitPorts : [],
       killSwitch: process.platform === 'win32' && appRules.some((rule) => rule.killSwitch),
   }));
 }
@@ -263,18 +285,68 @@ function channelIdentity(key) {
   return adapter?.ready ? JSON.stringify([adapter.adapterId, adapter.id, adapter.interfaceName]) : null;
 }
 
-function routingContext() {
+function exitScope(profile) {
+  if (!profile) return null;
+  const revision = profile.id === MERGED
+    ? store.data.profiles.map(({ id, name, updatedAt }) => [id, name, updatedAt])
+    : profile.updatedAt;
+  return JSON.stringify([connectedAt, profile.id, revision]);
+}
+
+function routingContext(profile = store.activeProfile) {
   const available = new Set(Object.keys(probePorts).filter((key) => channelIdentity(key)));
   if (uplinks.wifi) available.add('wifi');
   if (uplinks.ethernet) available.add('ethernet');
   const valid = Object.fromEntries(Object.entries(health).filter(([key, data]) => data.identity === channelIdentity(key)));
-  return { available, health: valid, trustedWifiId: uplinks.wifi?.id };
+  return { available, health: valid, trustedWifiId: uplinks.wifi?.id, profileId: profile?.id,
+    vpnNodes: new Set(profile?.proxies.map(({ name }) => name)), exits: exitCatalog?.scope === exitScope(profile) ? exitCatalog.evidence : undefined };
 }
 
 async function getVpnExit() {
-  const { proxies } = await core.api('GET', '/proxies');
-  const name = proxies[VPN]?.now;
-  return name === AUTO ? proxies[AUTO]?.now : name;
+  const primary = await core.api('GET', `/proxies/${VPN}`);
+  const proxies = { [VPN]: primary };
+  if (primary.now === AUTO || primary.now === MAIN_RESERVE) {
+    proxies[primary.now] = await core.api('GET', `/proxies/${encodeURIComponent(primary.now)}`);
+  }
+  return mainSelection(proxies);
+}
+
+function refreshCountryExits() {
+  if (exitRun || !connected || process.platform !== 'win32') return;
+  const rules = effectiveRules(store.data).filter((rule) => rule.action === 'vpn' && rule.vpnExit?.mode === 'country');
+  if (!rules.length) return;
+  const profile = store.activeProfile;
+  const config = appliedConfig;
+  const listeners = config?.listeners?.filter(({ name }) => name.startsWith(PROBE_GROUP_PREFIX)) || [];
+  if (!profile || !listeners.length) return;
+  const scope = exitScope(profile);
+  const current = () => connected && scope === exitScope(store.activeProfile) && config === appliedConfig;
+  if (exitCatalog?.scope !== scope) exitCatalog = { scope, evidence: new Map() };
+  const { evidence } = exitCatalog;
+  const countries = new Set(rules.map(({ vpnExit }) => vpnExit.country));
+  const priorities = new Set(rules.map(({ process }) => decisions[process.toLowerCase()]?.vpnNode).filter(Boolean));
+  const queue = probeQueue(profile.proxies, countries, evidence, priorities).slice(0, listeners.length * 3);
+  if (!queue.length) return;
+  let next = 0;
+  exitRun = Promise.all(listeners.map(async (listener) => {
+    const endpoint = `/proxies/${encodeURIComponent(listener.proxy)}`;
+    while (current() && next < queue.length) {
+      const name = queue[next++];
+      const started = Date.now();
+      let hit;
+      try {
+        await core.api('PUT', endpoint, { name });
+        hit = await probeExit(listener);
+        if (!current() || (await core.api('GET', endpoint)).now !== name) continue;
+      } catch {
+        hit = null;
+      }
+      if (current()) evidence.set(name, { ...hit, checkedAt: Date.now(), delay: Date.now() - started });
+    }
+  })).then(() => {
+    if (current()) return refreshAppNetwork();
+  }).catch((error) => send('error', { message: `Не удалось применить выход VPN: ${error.message}` }))
+    .finally(() => { exitRun = null; });
 }
 
 async function refreshChannelHealth() {
@@ -321,6 +393,7 @@ function applyConfig() {
     core.writeConfig(toYaml(next));
     if (core.running) await core.reload();
     appliedConfig = next;
+    if (core.running) currentNode = await getVpnExit().catch(() => null);
   });
   configQueue = result.catch(() => {});
   return result;
@@ -410,10 +483,14 @@ function refreshAppNetwork(changedProcess) {
     uplinks = next;
     const oldDecisions = decisions;
     const context = routingContext();
+    let routeChanged = false;
     const nextDecisions = Object.fromEntries(effective.map((rule) => {
       const process = rule.process.toLowerCase();
       const before = oldDecisions[process];
       const decision = evaluateRule(rule, context, before);
+      if (!before || before.action !== decision.action || before.adapterId !== decision.adapterId || before.vpnNode !== decision.vpnNode) {
+        routeChanged = true;
+      }
       if (before && (before.action !== decision.action || before.adapterId !== decision.adapterId || before.vpnNode !== decision.vpnNode)) {
         if (!before.reserve || decision.reserve || decision.action === 'block' || rule.country) pendingAppConnections.add(process);
         events.push({ process, message: decision.reason || (before.reserve ? 'Основной маршрут восстановлен' : 'Применён новый маршрут') });
@@ -421,9 +498,8 @@ function refreshAppNetwork(changedProcess) {
       return [process, decision];
     }));
     decisions = nextDecisions;
-    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0
-        && JSON.stringify(oldDecisions) === JSON.stringify(nextDecisions)) {
-      if (adaptersChanged || connected && Object.keys(health).length) broadcast();
+    if (!changed('wifi') && !changed('ethernet') && pendingAppConnections.size === 0 && !routeChanged) {
+      if (adaptersChanged || connected && (Object.keys(health).length || JSON.stringify(oldDecisions) !== JSON.stringify(nextDecisions))) broadcast();
       return;
     }
     try {
@@ -449,7 +525,7 @@ function refreshAppNetwork(changedProcess) {
 }
 
 function hasNetworkRule(rule) {
-  return rule.trustedWifi || rule.action === 'wifi' || rule.action === 'ethernet' || rule.fallback || rule.country;
+  return rule.trustedWifi || rule.action === 'wifi' || rule.action === 'ethernet' || rule.fallback || rule.country || rule.vpnExit;
 }
 
 async function assignProbePorts() {
@@ -458,9 +534,26 @@ async function assignProbePorts() {
     .map((rule) => routeKey(rule.action, rule.adapterId))]);
   const ports = await Promise.all([...keys].map(async (key) => [key, probePorts[key] || await freePort()]));
   probePorts = Object.fromEntries(ports);
+  if (!exitPorts.length && hasCountryExit(store.data)) {
+    for (let i = 0; i < 4; i++) {
+      let port;
+      do { port = await freePort(); } while (exitPorts.includes(port));
+      exitPorts.push(port);
+    }
+  }
 }
 
 // ---------- Подключение ----------
+
+function hasCountryExit(data) {
+  return effectiveRules(data).some((rule) => rule.action === 'vpn' && rule.vpnExit?.mode === 'country');
+}
+
+function validateExitRules(data, settings) {
+  const rules = effectiveRules(data).filter((rule) => rule.action === 'vpn' && rule.vpnExit);
+  if (rules.some((rule) => rule.killSwitch)) throw new Error('Для отдельного выхода приложения выключите его системный Kill Switch');
+  if (rules.length && process.platform === 'win32' && !settings.tun) throw new Error('Для отдельных выходов приложений включите TUN в настройках Halo');
+}
 
 async function checkKillSwitchPort(mixedPort) {
   if (mixedPort === KILL_SWITCH_PORT) throw new Error(`Порт ${KILL_SWITCH_PORT} зарезервирован для Kill Switch`);
@@ -517,6 +610,7 @@ async function connectNow() {
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   const s = store.data.settings;
+  validateExitRules(store.data, s);
   if (s.tun && !(await canTun())) throw needAdminError();
   try {
     await freePort(s.mixedPort, s.allowLan ? '0.0.0.0' : '127.0.0.1');
@@ -550,6 +644,7 @@ async function connectNow() {
   connected = true;
   connectedAt = Date.now();
   broadcast();
+  refreshCountryExits();
   if (store.activeProfile?.id === MERGED) scanSubscriptions().catch(() => {});
 }
 
@@ -561,6 +656,7 @@ function resetSession() {
     try { store.save(); trafficDirty = false; } catch { /* сохраним позже */ }
   }
   health = {};
+  exitCatalog = null;
   vpnExit = null;
   currentNode = null;
   connected = false;
@@ -958,7 +1054,7 @@ function updateTray() {
         submenu: [AUTO, ...(store.activeProfile?.proxies || []).slice(0, 20).map((p) => p.name)].map((name) => ({
           label: name,
           type: 'radio',
-          checked: name === (currentNode || selectedNodeFor(store.activeProfile) || AUTO),
+          checked: name === (selectedNodeFor(store.activeProfile) || AUTO),
           click: () => selectNode(name).catch((e) => notify(APP_NAME, e.message)),
         })),
       },
@@ -1000,6 +1096,7 @@ async function setSettingsNow(input) {
   const partial = validate.settingsPatch(input, Object.keys(CATEGORIES));
   const before = store.data.settings;
   const next = { ...before, ...partial, categories: { ...before.categories, ...(partial.categories || {}) } };
+  if (connected || partial.tun === false) validateExitRules(store.data, next);
   if (process.platform === 'win32' && next.mixedPort === KILL_SWITCH_PORT && store.data.appRules.some((rule) => rule.killSwitch)) {
     throw new Error(`Порт ${KILL_SWITCH_PORT} зарезервирован для Kill Switch`);
   }
@@ -1140,6 +1237,7 @@ function routingTransaction(change) {
       if (!same) throw new Error('Профиль меняет защищённое приложение. Сначала выключите его Kill Switch');
       same.killSwitch = true;
     }
+    if (connected) validateExitRules(next, next.settings);
     const changes = previewChanges(previous, next);
     for (const item of changes) pendingAppConnections.add(item.process.toLowerCase());
     store.data = next;
@@ -1384,6 +1482,7 @@ function registerIpc() {
     if (!rule?.path) throw new Error('Добавьте приложение выбором файла .exe');
     if (enable === true) {
       if (rule.action !== 'vpn') throw new Error('Для Kill Switch выберите маршрут VPN');
+      if (rule.vpnExit) throw new Error('Для системного Kill Switch выберите основной выход Halo');
       if (rule.trustedWifi) throw new Error('Сначала выключите Kill Switch по сети Wi-Fi для этого приложения');
       const own = [process.execPath, core.binPath, service.exePath].map((file) => path.resolve(file).toLowerCase());
       if (own.includes(path.resolve(rule.path).toLowerCase())) throw new Error('Нельзя применять Kill Switch к файлам самого Halo');
@@ -1411,6 +1510,24 @@ function registerIpc() {
       broadcast();
     }
     return status;
+  }));
+  handle('apps:exit:set', (name, mode, value) => routingTransaction((draft) => {
+    if (process.platform !== 'win32') throw new Error('Отдельные выходы приложений доступны в Windows');
+    const rule = draft.appRules.find((item) => item.process === name);
+    if (!rule) throw new Error('Правило приложения не найдено');
+    if (mode === 'main') {
+      delete rule.vpnExit;
+      return;
+    }
+    if (rule.killSwitch) throw new Error('Сначала выключите системный Kill Switch для этого приложения');
+    if (mode === 'country' && typeof value === 'string' && /^[A-Z]{2}$/.test(value)) {
+      rule.vpnExit = { mode, country: value };
+    } else if (mode === 'node' && store.activeProfile?.proxies.some((proxy) => proxy.name === value)) {
+      rule.vpnExit = { mode, name: value, profileId: store.activeProfile.id };
+    } else throw new Error('Выберите страну или сервер из списка');
+    rule.action = 'vpn';
+    rule.inheritRoute = false;
+    rule.routeUpdatedAt = Date.now();
   }));
   handle('apps:preview-rule', previewRule);
   handle('apps:primary', async (process) => {
@@ -1450,6 +1567,7 @@ function registerIpc() {
     }
     if (adapterId != null && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(adapterId)) throw new Error('Некорректный идентификатор адаптера');
     const next = { process, name, icon, path: nextPath, action, killSwitch: previous?.killSwitch, routeUpdatedAt: Date.now() };
+    if (action === 'vpn' && previous?.vpnExit) next.vpnExit = previous.vpnExit;
     next.groupId = groupId === undefined ? previous?.groupId : store.data.routingGroups.find((group) => group.id === groupId)?.id;
     next.inheritRoute = next.groupId && (inheritRoute ?? (action === previous?.action && previous?.inheritRoute));
     next.adapterId = adapterId === undefined && previous?.action === action ? previous.adapterId : adapterId || undefined;
@@ -1512,8 +1630,11 @@ function registerIpc() {
     const session = connectedAt;
     const { proxies } = await core.api('GET', '/proxies');
     if (!connected || connectedAt !== session || store.data.activeProfileId !== profileId) return null;
-    currentNode = proxies[VPN]?.now || null;
-    return { now: proxies[VPN]?.now, auto: proxies[AUTO]?.now, all: proxies };
+    const previous = currentNode;
+    currentNode = mainSelection(proxies);
+    if (previous !== currentNode) broadcast();
+    const all = Object.fromEntries(Object.entries(proxies).filter(([name]) => !name.startsWith(PROBE_GROUP_PREFIX)));
+    return { now: proxies[VPN]?.now === MAIN_RESERVE ? currentNode : proxies[VPN]?.now, auto: proxies[AUTO]?.now, all };
   });
   handle('proxy:select', (name) => selectNode(String(name)));
   handle('proxy:testAll', testAllDelays);
@@ -1733,6 +1854,7 @@ app.whenReady().then(async () => {
   setInterval(scheduledUpdateCheck, UPDATE_CHECK_INTERVAL);
   // Другой клиент может перебить системный прокси — возвращаем его, пока подключены.
   setInterval(() => guardProxy().catch(() => {}), 4000);
+  setInterval(refreshCountryExits, 3000);
   setInterval(() => {
     if (connected && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
   }, 15 * 60 * 1000);
