@@ -249,7 +249,7 @@ class Server
         string cmd = Str(req, "cmd");
         lock (sync)
         {
-            if (cmd == "start") StartCore(Str(req, "config"), Str(req, "geoDir"), Convert.ToInt32(req.ContainsKey("ownerPid") ? req["ownerPid"] : 0));
+            if (cmd == "start") StartCore(Str(req, "config"), Str(req, "geoDir"), Convert.ToInt32(req.ContainsKey("ownerPid") ? req["ownerPid"] : 0), req.ContainsKey("geoStrict") && Convert.ToBoolean(req["geoStrict"]));
             else if (cmd == "config") WriteRuntime(Str(req, "config"), Str(req, "geoDir"));
             else if (cmd == "stop") StopCore();
             else if (cmd != "status") throw new Exception("Неизвестная команда: " + cmd);
@@ -326,11 +326,40 @@ class Server
         }
     }
 
-    void StartCore(string config, string geoDir, int owner)
+    void CopyGeoPair(string geoDir)
+    {
+        if (string.IsNullOrEmpty(geoDir) || !Path.IsPathRooted(geoDir) || geoDir.StartsWith("\\\\"))
+            throw new Exception("Неверная папка комплектa геобаз");
+        try
+        {
+            foreach (var name in GeoFiles)
+            {
+                var src = new FileInfo(Path.Combine(geoDir, name));
+                if (!src.Exists || (src.Attributes & FileAttributes.ReparsePoint) != 0 || src.Length == 0 || src.Length > MaxGeoFile)
+                    throw new Exception("Недоступен " + name);
+                File.Copy(src.FullName, Path.Combine(runtimeDir, name + ".stage"), true);
+            }
+            foreach (var name in GeoFiles)
+            {
+                var stage = Path.Combine(runtimeDir, name + ".stage");
+                var dest = Path.Combine(runtimeDir, name);
+                if (File.Exists(dest)) File.Replace(stage, dest, null);
+                else File.Move(stage, dest);
+            }
+        }
+        finally
+        {
+            foreach (var name in GeoFiles)
+                File.Delete(Path.Combine(runtimeDir, name + ".stage"));
+        }
+    }
+
+    void StartCore(string config, string geoDir, int owner, bool geoStrict)
     {
         if (!File.Exists(corePath)) throw new Exception("Не найдено ядро: " + corePath);
         StopCore();
-        WriteRuntime(config, geoDir);
+        WriteRuntime(config, geoStrict ? null : geoDir);
+        if (geoStrict) CopyGeoPair(geoDir);
         exitCode = null;
         string configPath = Path.Combine(runtimeDir, "config.yaml");
         var psi = new ProcessStartInfo(corePath, "-d \"" + runtimeDir.TrimEnd('\\') + "\" -f \"" + configPath + "\"")

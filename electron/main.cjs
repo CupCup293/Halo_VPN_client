@@ -20,7 +20,7 @@ const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
-const { updateGeo, filterNameserverPolicy } = require('./geo-update.cjs');
+const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
 const isDev = !!process.env.VITE_DEV;
@@ -49,6 +49,10 @@ let autoConnectGeneration = 0;
 let configQueue = Promise.resolve();
 let geoState = { updating: false, error: null };
 let geoRun = null;
+let installedGeo = null;
+let geoCheckedAt = 0;
+let crashRecoveryAttempt = 0;
+const CRASH_RETRY_DELAYS = [1000, 3000, 10000];
 let serviceInfo = { installed: false, running: false, outdated: false };
 let connected = false;
 let connectedAt = 0;
@@ -113,7 +117,11 @@ function publicState() {
     version: app.getVersion(),
     platform: process.platform,
     update: updater?.state || null,
-    geo: { updatedAt: store.data.geoUpdatedAt || null, updating: geoState.updating, error: geoState.error, bundled: bundledGeo() },
+    geo: {
+      updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
+      reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
+      updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+    },
     coreVersion: 'mihomo 1.19',
     service: serviceInfo,
     conflicts,
@@ -203,36 +211,21 @@ function currentConfig() {
   }));
 }
 
-/**
- * Гео-базы: если их нет или они чужие — подкладываем вшитые в программу. Правила с категориями,
- * которых нет в базе, убираем: иначе ядро откажется загружать конфиг целиком и VPN не включится.
- */
-function prepareGeo() {
-  try {
-    geodata.restoreBackup(core.workDir, resource('geo'));
-  } catch {
-    /* нет доступа к папке — сработает фильтр правил */
-  }
-}
-
-function geoReady() {
-  const geo = geodata.available(core.workDir);
-  return ['geoip', 'geosite'].every((kind) => geo[kind] && geodata.REQUIRED[kind].every((code) => geo[kind].has(code)));
-}
+const geoRoot = () => path.join(core.workDir, 'geo-sets');
 
 /** Перед запуском ядра базы должны быть на месте: вшитые (Offline-версия) или скачанные Halo. */
 async function ensureGeo() {
-  prepareGeo();
-  if (geoReady()) return;
   try {
-    await refreshGeo();
+    installedGeo = await selectGeo(geoRoot());
+    if (!installedGeo) await refreshGeo({ initial: true });
+    core.geoDir = installedGeo.dir;
   } catch (error) {
     throw new Error(`Не удалось скачать списки блокировок: ${error.message}. Проверьте интернет или установите Halo-Setup-Offline — в нём списки уже внутри`);
   }
 }
 
 function withAvailableGeo(cfg) {
-  const geo = geodata.available(core.workDir);
+  const geo = geodata.available(core.geoDir);
   cfg.rules = geodata.filterRules(cfg.rules, geo).rules;
   cfg.dns['nameserver-policy'] = filterNameserverPolicy(cfg.dns['nameserver-policy'], geo.geosite);
   return cfg;
@@ -246,19 +239,36 @@ async function networkFetch() {
   return (url, options) => ses.fetch(url, options);
 }
 
-/** Обновляет списки блокировок; при подключённом VPN перезагружает конфиг ядра. */
-function refreshGeo() {
+/** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
+function refreshGeo({ initial = false } = {}) {
   if (geoRun) return geoRun;
   geoState = { updating: true, error: null };
   broadcast();
   geoRun = (async () => {
     try {
-      const { updated } = await updateGeo(core.workDir, await networkFetch());
-      store.data.geoUpdatedAt = Date.now();
-      store.save();
-      if (updated.length && core.running) await applyConfig();
+      const current = await selectGeo(geoRoot());
+      const options = { binPath: core.binPath, inUse: core.geoDir };
+      if (initial && current) {
+        installedGeo = current;
+      } else if (!current && bundledGeo()) {
+        try {
+          installedGeo = await installBundledGeo(geoRoot(), resource('geo'), options);
+        } catch (error) {
+          installedGeo = await updateGeo(geoRoot(), await networkFetch(), options);
+          installedGeo.reason = ['Встроенный комплект повреждён', installedGeo.reason].filter(Boolean).join(' / ');
+        }
+      } else {
+        const fetchGeo = await networkFetch();
+        const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
+          if (current) throw error;
+          return MANIFEST;
+        });
+        installedGeo = current?.version === manifest.version ? current
+          : await updateGeo(geoRoot(), fetchGeo, { ...options, manifest });
+      }
+      geoCheckedAt = Date.now();
       geoState = { updating: false, error: null };
-      return { updated };
+      return { updated: installedGeo.dir === current?.dir ? [] : ['GeoIP.dat', 'GeoSite.dat'] };
     } catch (error) {
       geoState = { updating: false, error: error.message };
       throw error;
@@ -270,7 +280,7 @@ function refreshGeo() {
 let geoAttemptAt = 0;
 function scheduledGeoUpdate() {
   if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP) return;
-  if (Date.now() - (store.data.geoUpdatedAt || 0) < 23 * 3600e3) return;
+  if (Date.now() - Math.max(geoCheckedAt, installedGeo?.updatedAt || 0) < 23 * 3600e3) return;
   // После неудачи не перекачиваем ~100 МБ каждый час: повтор не чаще раза в 3 часа.
   if (Date.now() - geoAttemptAt < 3 * 3600e3) return;
   geoAttemptAt = Date.now();
@@ -388,7 +398,6 @@ async function refreshChannelHealth() {
 
 function applyConfig() {
   const result = configQueue.then(async () => {
-    prepareGeo();
     const next = currentConfig();
     core.writeConfig(toYaml(next));
     if (core.running) await core.reload();
@@ -597,12 +606,25 @@ function serial(task) {
 
 function connect() {
   autoConnectGeneration++;
+  crashRecoveryAttempt = 0;
   return serial(connectNow);
 }
 
 function disconnect() {
   autoConnectGeneration++;
   return serial(disconnectNow);
+}
+
+function retryAfterCoreExit(generation) {
+  if (quitting || generation !== autoConnectGeneration || crashRecoveryAttempt >= CRASH_RETRY_DELAYS.length) return;
+  const delay = CRASH_RETRY_DELAYS[crashRecoveryAttempt++];
+  setTimeout(() => serial(async () => {
+    if (quitting || connected || generation !== autoConnectGeneration) return;
+    await connectNow();
+  }).catch((error) => {
+    send('error', { message: error.message });
+    retryAfterCoreExit(generation);
+  }), delay).unref();
 }
 
 async function connectNow() {
@@ -709,9 +731,10 @@ async function addProfile(input, name) {
   if (!url) throw new Error('Введите ссылку на подписку, которая начинается с https://');
   if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
   const data = await subFetch(url);
+  if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
   const profile = {
     id: crypto.randomUUID(),
-    name: String(name || data.title || new URL(url).hostname.replace(/^(sub|www)\./, '')).trim().slice(0, 60),
+    name: (String(name || '').trim() || String(data.title || '').trim() || new URL(url).hostname.replace(/^(sub|www)\./, '')).slice(0, 60),
     url,
     format: data.format,
     proxies: uniqueNames(data.proxies),
@@ -1820,15 +1843,24 @@ app.whenReady().then(async () => {
     secretFile: path.join(app.getPath('userData'), 'service.key'),
   });
   core = new Core({ binPath: coreBin(), workDir: path.join(app.getPath('userData'), 'core'), service: process.platform === 'win32' ? service : null });
+  selectGeo(geoRoot()).then((selected) => {
+    if (!installedGeo && selected) { installedGeo = selected; broadcast(); }
+  }).catch(() => {});
   core.on('traffic', (t) => send('traffic', t));
   core.on('log', (l) => send('log', l));
   core.on('exit', ({ reason }) => {
     if (connected) {
-      if (proxySetByUs) setSystemProxy(false).catch(() => {});
+      const generation = autoConnectGeneration;
+      const clearProxy = proxySetByUs;
+      if (Date.now() - connectedAt >= 60000) crashRecoveryAttempt = 0;
       proxySetByUs = false;
       resetSession();
       send('error', { message: reason ? `Ядро остановилось: ${reason}` : 'Ядро остановилось' });
       broadcast();
+      serial(async () => {
+        if (clearProxy) await setSystemProxy(false).catch(() => {});
+        retryAfterCoreExit(generation);
+      });
     }
   });
   createUpdater();

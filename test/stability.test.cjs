@@ -8,22 +8,12 @@ const { setTimeout: wait } = require('node:timers/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { mergedSubscription, MERGED } = require('../electron/subscription-pool.cjs');
-const { updateGeo, filterNameserverPolicy, GEO_MIRRORS } = require('../electron/geo-update.cjs');
+const { updateGeo, filterNameserverPolicy, GEO_MIRRORS, installBundledGeo, selectGeo, TARGET } = require('../electron/geo-update.cjs');
 const geodata = require('../electron/geodata.cjs');
 const { buildConfig, toYaml } = require('../electron/config.cjs');
 const { Core } = require('../electron/core.cjs');
 const { freePort } = require('../electron/network-diagnostics.cjs');
 const { mainSelection } = require('../electron/exit-routing.cjs');
-
-/** Минимальный .dat: repeated Entry { string code = 1 } — ровно то, что читает geodata.readCodes. */
-function fakeDat(codes) {
-  const parts = codes.map((code) => {
-    const name = Buffer.from(code);
-    const entry = Buffer.concat([Buffer.from([0x0a, name.length]), name]);
-    return Buffer.concat([Buffer.from([0x0a, entry.length]), entry]);
-  });
-  return Buffer.concat([...parts, Buffer.from([0x12, 0x80, 0x10]), Buffer.alloc(2048)]);
-}
 
 test('«Все подписки» появляются только при двух подписках и складывают остаток', () => {
   const a = { id: 'a', name: 'A', proxies: [{ name: 'x' }], usage: { upload: 1, download: 2, total: 10, expire: 1000 } };
@@ -39,42 +29,6 @@ test('«Все подписки» появляются только при дв�
   assert.equal(unlimited.usage.expire, 0);
 });
 
-test('гео-базы: недоступное зеркало пропускается, чужая база отвергается', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-geo-'));
-  const good = { geoip: fakeDat(['ru-blocked', 'private', 'ru']), geosite: fakeDat(['ru-blocked', 'ru-available-only-inside', 'category-ads-all']) };
-  const calls = [];
-  const fetchImpl = async (url) => {
-    calls.push(url);
-    const kind = url.includes('geoip') ? 'geoip' : 'geosite';
-    if (url === GEO_MIRRORS[kind][0]) return new Response('blocked', { status: 403 });
-    return new Response(good[kind]);
-  };
-  const { updated } = await updateGeo(dir, fetchImpl);
-  assert.deepEqual(updated.sort(), ['GeoIP.dat', 'GeoSite.dat']);
-  assert.ok(geodata.readCodes(path.join(dir, 'GeoSite.dat')).has('ru-blocked'));
-  assert.equal(calls.length, 4);
-  // Старая база в нижнем регистре удаляется, а свежая — нет (в Windows это один и тот же файл).
-  fs.writeFileSync(path.join(dir, 'geoip.dat'), 'old');
-  await updateGeo(dir, async (url) => new Response(good[url.includes('geoip') ? 'geoip' : 'geosite']));
-  assert.ok(geodata.readCodes(path.join(dir, 'GeoIP.dat'))?.has('ru-blocked'));
-  assert.ok(geodata.readCodes(path.join(dir, 'GeoSite.dat'))?.has('ru-blocked'));
-
-  // Та же база ещё раз — файлы не трогаем.
-  const again = await updateGeo(dir, async (url) => new Response(good[url.includes('geoip') ? 'geoip' : 'geosite']));
-  assert.deepEqual(again.updated, []);
-
-  // База без российских категорий не заменяет рабочую.
-  const before = fs.readFileSync(path.join(dir, 'GeoIP.dat'));
-  const truncated = good.geoip.subarray(0, good.geoip.length - 1);
-  await assert.rejects(updateGeo(dir, async () => new Response(truncated)), /Не удалось обновить GeoIP\.dat/);
-  await assert.rejects(updateGeo(dir, async () => new Response(good.geoip, {
-    headers: { 'content-length': String(301 * 1024 * 1024) },
-  })), /неожиданный размер файла/);
-  await assert.rejects(updateGeo(dir, async () => new Response(fakeDat(['cn', 'us']))), /Не удалось обновить GeoIP\.dat/);
-  assert.deepEqual(fs.readFileSync(path.join(dir, 'GeoIP.dat')), before);
-  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.download')), []);
-});
-
 test('категории без базы убираются из nameserver-policy', () => {
   const policy = { 'geosite:ru-blocked,youtube,missing': ['https://1.1.1.1/dns-query#VPN'], 'geosite:missing': ['x'], '+.lan': ['y'] };
   assert.deepEqual(filterNameserverPolicy(policy, new Set(['ru-blocked', 'youtube'])), {
@@ -88,6 +42,47 @@ const root = path.join(__dirname, '..');
 const bin = process.platform === 'win32' ? path.join(root, 'resources', 'core', 'mihomo.exe') : path.join(root, 'resources', 'core-linux', 'mihomo');
 const geoDir = path.join(root, 'resources', 'geo');
 const runnable = fs.existsSync(bin) && fs.existsSync(path.join(geoDir, 'GeoSite.dat')) && (process.platform === 'win32' || process.platform === 'linux');
+
+test('геобазы: резервное зеркало, отказ второй загрузки и откат всей пары', {
+  skip: !runnable && 'нет ядра или встроенного комплекта', timeout: 60000,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-geo-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binPath = bin;
+  const first = await installBundledGeo(dir, geoDir, { binPath });
+  const reply = (kind) => new Response(require('node:stream').Readable.toWeb(fs.createReadStream(path.join(geoDir, TARGET[kind]))));
+  const options = { binPath };
+  await assert.rejects(updateGeo(dir, async (url) => {
+    if (url.endsWith('geoip.dat')) return reply('geoip');
+    return new Response('truncated');
+  }, options), /GeoSite.dat.*SHA-256/);
+  assert.equal((await selectGeo(dir)).dir, first.dir);
+  assert.equal(fs.readdirSync(dir).filter((entry) => entry.startsWith('.')).length, 0);
+  const second = await updateGeo(dir, async (url) => {
+    const kind = url.endsWith('geoip.dat') ? 'geoip' : 'geosite';
+    return url === GEO_MIRRORS[kind][0] ? new Response('blocked', { status: 403 }) : reply(kind);
+  }, options);
+  assert.match(second.reason, /ghfast/);
+  assert.equal((await selectGeo(dir)).dir, second.dir);
+
+  // The paths used by a core session are pinned to one generation.
+  const core = new Core({ binPath, workDir: dir });
+  core.geoDir = second.dir;
+  core.controller.port = await freePort();
+  core.writeConfig(toYaml({ 'external-controller': `127.0.0.1:${core.controller.port}`,
+    secret: core.controller.secret, 'geodata-mode': true, rules: ['GEOIP,ru-blocked,REJECT,no-resolve', 'GEOSITE,ru-blocked,REJECT', 'MATCH,DIRECT'] }));
+  try {
+    await core.start();
+    await core.reload();
+  } finally {
+    await core.stop();
+  }
+
+  fs.truncateSync(path.join(second.dir, TARGET.geosite), 20);
+  const fallback = await selectGeo(dir);
+  assert.equal(fallback.dir, first.dir);
+  assert.match(fallback.reason, /повреждён/);
+});
 
 test('mihomo переключает основной узел и независимо тестирует два выхода', {
   skip: !runnable && 'нет ядра или гео-баз',

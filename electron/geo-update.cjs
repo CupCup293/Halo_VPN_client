@@ -1,104 +1,198 @@
-// Обновление гео-баз (списков блокировок) силами Halo, а не ядра.
-// Ядро качает базы только с одного адреса и без VPN, поэтому в России загрузка то проходит, то нет.
-// Halo пробует несколько зеркал, при подключении качает через VPN, проверяет содержимое и только потом
-// заменяет файлы. Пока свежей базы нет, работает база, вшитая в программу (resources/geo).
-const fs = require('node:fs');
+const fs = require('node:fs/promises');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { createHash, randomUUID } = require('node:crypto');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const { createReadStream, createWriteStream } = require('node:fs');
 const { readCodes, REQUIRED } = require('./geodata.cjs');
+const MANIFEST = require('./geo-manifest.json');
 
 const REPO = 'runetfreedom/russia-v2ray-rules-dat';
-const GEO_MIRRORS = {
-  geoip: [
-    `https://github.com/${REPO}/releases/latest/download/geoip.dat`,
-    `https://raw.githubusercontent.com/${REPO}/release/geoip.dat`,
-    `https://fastly.jsdelivr.net/gh/${REPO}@release/geoip.dat`,
-    `https://cdn.jsdelivr.net/gh/${REPO}@release/geoip.dat`,
-  ],
-  geosite: [
-    `https://github.com/${REPO}/releases/latest/download/geosite.dat`,
-    `https://raw.githubusercontent.com/${REPO}/release/geosite.dat`,
-  ],
-};
 const TARGET = { geoip: 'GeoIP.dat', geosite: 'GeoSite.dat' };
-const OTHER_NAMES = { geoip: ['geoip.dat'], geosite: ['geosite.dat'] };
-const TIMEOUT = 5 * 60 * 1000;
-const MAX_SIZE = 300 * 1024 * 1024;
-
-function sameFile(a, b) {
-  if (a === b) return true;
-  try {
-    const x = fs.statSync(a, { bigint: true });
-    const y = fs.statSync(b, { bigint: true });
-    return x.ino === y.ino && x.dev === y.dev;
-  } catch {
-    return false;
-  }
-}
-
-function valid(file, kind) {
-  const codes = readCodes(file);
-  return !!codes && REQUIRED[kind].every((code) => codes.has(code));
-}
-
-async function digest(file) {
-  const hash = createHash('sha256');
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
-}
-
-/**
- * Скачивает обе базы в dir. fetchImpl — fetch (через VPN или напрямую).
- * Возвращает { updated: ['GeoIP.dat', …] }; если ни одно зеркало не дало корректную базу — ошибка.
- */
-async function updateGeo(dir, fetchImpl = fetch) {
-  fs.mkdirSync(dir, { recursive: true });
-  const updated = [];
-  const errors = [];
-  for (const kind of Object.keys(GEO_MIRRORS)) {
-    const target = path.join(dir, TARGET[kind]);
-    const tmp = `${target}.download`;
-    let done = false;
-    for (const url of GEO_MIRRORS[kind]) {
-      try {
-        const res = await fetchImpl(url, { signal: AbortSignal.timeout(TIMEOUT), cache: 'no-store' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        if (!res.body || Number(res.headers.get('content-length')) > MAX_SIZE) throw new Error('неожиданный размер файла');
-        let size = 0;
-        const limit = new Transform({
-          transform(chunk, _encoding, done) {
-            size += chunk.length;
-            if (size > MAX_SIZE) return done(new Error('неожиданный размер файла'));
-            done(null, chunk);
-          },
-        });
-        await pipeline(Readable.fromWeb(res.body), limit, fs.createWriteStream(tmp));
-        if (size < 1024) throw new Error('неожиданный размер файла');
-        if (!valid(tmp, kind)) throw new Error('в базе нет российских категорий');
-        const same = fs.existsSync(target) && fs.statSync(target).size === size && await digest(target) === await digest(tmp);
-        if (same) fs.rmSync(tmp, { force: true });
-        else {
-          fs.renameSync(tmp, target);
-          updated.push(TARGET[kind]);
-        }
-        for (const name of OTHER_NAMES[kind]) {
-          const other = path.join(dir, name);
-          // В Windows и macOS регистр в имени не важен: geosite.dat и GeoSite.dat — один и тот же файл.
-          if (!fs.existsSync(other) || sameFile(other, target)) continue;
-          fs.rmSync(other, { force: true });
-        }
-        done = true;
-        break;
-      } catch (error) {
-        fs.rmSync(tmp, { force: true });
-        errors.push(`${new URL(url).host}: ${error.name === 'TimeoutError' ? 'нет ответа' : error.message}`);
+const KINDS = Object.keys(TARGET);
+function mirrors(kind, version) {
+  const raw = `https://raw.githubusercontent.com/${REPO}/${version}/${kind}.dat`;
+  const urls = [raw];
+  // Mirrors store immutable objects at <base>/<revision>/<file>.
+  const base = process.env.HALO_GEO_MIRROR_URL;
+  if (base) {
+    try {
+      const url = new URL(base);
+      if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) {
+        urls.push(new URL(`${url.pathname.replace(/\/$/, '')}/${version}/${kind}.dat`, url.origin).href);
       }
-    }
-    if (!done) throw new Error(`Не удалось обновить ${TARGET[kind]} (${errors.slice(-GEO_MIRRORS[kind].length).join('; ')})`);
+    } catch { /* use the default sources if the deployment URL is invalid */ }
   }
-  return { updated };
+  return [...urls, `https://ghfast.top/${raw}`];
+}
+const GEO_MIRRORS = Object.fromEntries(KINDS.map((kind) => [kind, mirrors(kind, MANIFEST.version)]));
+const MAX_SIZE = 120 * 1024 * 1024;
+const SLOT = /^[a-f0-9-]{36}$/;
+const REVISION = /^[a-f0-9]{40}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
+
+function validManifest(manifest) {
+  return REVISION.test(manifest?.version || '') && KINDS.every((kind) => SHA256.test(manifest.sha256?.[kind] || ''));
+}
+
+async function verifyFile(file, kind, manifest) {
+  const stat = await fs.stat(file);
+  if (!stat.isFile() || stat.size > MAX_SIZE) throw new Error(`${TARGET[kind]}: неверный размер`);
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  if (hash.digest('hex') !== manifest.sha256[kind]) throw new Error(`${TARGET[kind]}: SHA-256 не совпадает`);
+  const codes = readCodes(file);
+  if (!codes || !REQUIRED[kind].every((code) => codes.has(code))) {
+    throw new Error(`${TARGET[kind]}: отсутствуют обязательные категории`);
+  }
+}
+
+async function validateGeo(dir, binPath, manifest = MANIFEST) {
+  const results = await Promise.allSettled(KINDS.map((kind) => verifyFile(path.join(dir, TARGET[kind]), kind, manifest)));
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  if (!binPath) return;
+  const config = path.join(dir, 'geo-test.yaml');
+  await fs.writeFile(config, [
+    'geodata-mode: true', 'geo-auto-update: false', 'rules:',
+    ...REQUIRED.geoip.map((code) => `  - GEOIP,${code},REJECT,no-resolve`),
+    ...REQUIRED.geosite.map((code) => `  - GEOSITE,${code},REJECT`),
+    '  - MATCH,REJECT', '',
+  ].join('\n'));
+  try {
+    await promisify(execFile)(binPath, ['-t', '-d', dir, '-f', config], { timeout: 30000, windowsHide: true });
+  } finally {
+    await fs.rm(config, { force: true });
+  }
+}
+
+async function downloadFile(dir, kind, fetchImpl, deadline, manifest) {
+  const dest = path.join(dir, TARGET[kind]);
+  const errors = [];
+  for (const [index, url] of mirrors(kind, manifest.version).entries()) {
+    if (deadline.aborted) break;
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(45000)]);
+    try {
+      const res = await fetchImpl(url, { signal, cache: 'no-store' });
+      if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_SIZE) {
+        await res.body?.cancel();
+        throw new Error(`HTTP ${res.status} или неверный размер`);
+      }
+      let size = 0;
+      const limit = new Transform({
+        transform(chunk, _encoding, done) {
+          size += chunk.length;
+          done(size > MAX_SIZE ? new Error('Файл превышает лимит') : null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(res.body), limit, createWriteStream(dest), { signal });
+      await verifyFile(dest, kind, manifest);
+      if (index) return `${TARGET[kind]}: ${errors.join(', ')} → ${new URL(url).host}`;
+      return null;
+    } catch (error) {
+      await fs.rm(dest, { force: true });
+      errors.push(`${new URL(url).host}: ${error.message}`);
+    }
+  }
+  throw new Error(`${TARGET[kind]}: ${errors.join(', ') || 'истекло время загрузки'}`);
+}
+
+async function readSelection(root) {
+  try {
+    return JSON.parse(await fs.readFile(path.join(root, 'active.json'), 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    return {};
+  }
+}
+
+async function selectGeo(root) {
+  const { current, previous } = await readSelection(root) || {};
+  for (const entry of [current, previous]) {
+    if (!SLOT.test(entry?.slot || '') || !validManifest(entry.manifest)) continue;
+    const dir = path.join(root, entry.slot);
+    try {
+      await validateGeo(dir, null, entry.manifest);
+      return { ...entry, dir, version: entry.manifest.version, reason: entry === previous
+        ? 'Активный комплект повреждён. Работает предыдущий.' : entry.reason };
+    } catch {
+      // A damaged generation is never handed to the core.
+    }
+  }
+  return null;
+}
+
+async function install(root, binPath, stage, options = {}) {
+  await fs.mkdir(root, { recursive: true });
+  const slot = randomUUID();
+  const temp = await fs.mkdtemp(path.join(root, '.staging-'));
+  const dest = path.join(root, slot);
+  const marker = path.join(root, `.${slot}.json`);
+  let published = false;
+  try {
+    const reason = await stage(temp);
+    const manifest = options.manifest || MANIFEST;
+    await validateGeo(temp, binPath, manifest);
+    const old = await selectGeo(root);
+    const previous = old && { slot: old.slot, updatedAt: old.updatedAt, reason: old.reason, manifest: old.manifest };
+    const current = { slot, updatedAt: Date.now(), reason, manifest };
+    const selection = { current, previous };
+    const prior = await readSelection(root) || {};
+    await fs.rename(temp, dest);
+    await fs.writeFile(marker, JSON.stringify(selection), { flag: 'wx' });
+    await fs.rename(marker, path.join(root, 'active.json'));
+    published = true;
+    const obsolete = [prior.current?.slot, prior.previous?.slot].filter((value) =>
+      SLOT.test(value || '') && value !== previous?.slot && path.join(root, value) !== options.inUse);
+    await Promise.allSettled(obsolete.map((value) => fs.rm(path.join(root, value), { recursive: true, force: true })));
+    return { ...current, dir: dest, version: manifest.version };
+  } finally {
+    await Promise.allSettled([
+      fs.rm(temp, { recursive: true, force: true }), fs.rm(marker, { force: true }),
+      ...(!published ? [fs.rm(dest, { recursive: true, force: true })] : []),
+    ]);
+  }
+}
+
+function updateGeo(dir, fetchImpl = fetch, options = {}) {
+  const deadline = AbortSignal.timeout(90000);
+  return install(dir, options.binPath, async (stage) => {
+    const results = await Promise.allSettled(KINDS.map((kind) => downloadFile(stage, kind, fetchImpl, deadline, options.manifest || MANIFEST)));
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length) throw new Error(failures.map((result) => result.reason.message).join(' / '));
+    return results.map((result) => result.value).filter(Boolean).join(' / ') || null;
+  }, options);
+}
+
+// Trust the publisher's immutable revision on GitHub, never a checksum from the asset mirror.
+async function latestManifest(fetchImpl, current) {
+  const signal = AbortSignal.timeout(12000);
+  const get = async (url) => {
+    const response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
+    if (!response.ok) throw new Error(`Манифест геобаз: HTTP ${response.status}`);
+    return response;
+  };
+  const { sha: version } = await (await get(`https://api.github.com/repos/${REPO}/commits/release`)).json();
+  if (!REVISION.test(version || '')) throw new Error('Неверная версия манифеста геобаз');
+  if (current?.version === version) return current;
+  if (MANIFEST.version === version) return MANIFEST;
+  const hashes = await Promise.all(KINDS.map(async (kind) => {
+    const url = `https://raw.githubusercontent.com/${REPO}/${version}/${kind}.dat.sha256sum`;
+    const hash = (await (await get(url)).text()).trim().split(/\s+/)[0];
+    return [kind, hash];
+  }));
+  const manifest = { version, sha256: Object.fromEntries(hashes) };
+  if (!validManifest(manifest)) throw new Error('Неверные контрольные суммы геобаз');
+  return manifest;
+}
+
+function installBundledGeo(dir, bundled, options = {}) {
+  return install(dir, options.binPath, async (stage) => {
+    for (const file of Object.values(TARGET)) await fs.copyFile(path.join(bundled, file), path.join(stage, file));
+    return options.reason || 'Использован комплект из установщика';
+  }, options);
 }
 
 /** Убирает из nameserver-policy категории, которых нет в базе (иначе ядро не загрузит конфиг). */
@@ -117,4 +211,4 @@ function filterNameserverPolicy(policy, geosite) {
   return out;
 }
 
-module.exports = { updateGeo, filterNameserverPolicy, GEO_MIRRORS, TARGET };
+module.exports = { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, validateGeo, latestManifest, GEO_MIRRORS, TARGET, MANIFEST };

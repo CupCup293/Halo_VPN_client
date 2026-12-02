@@ -114,7 +114,7 @@ export function Settings() {
                 state.geo?.updating
                   ? 'Обновляем… при подключении — через VPN'
                   : state.geo?.error
-                    ? `${state.geo.error}. Работает прежняя база`
+                    ? state.geo.error
                     : state.geo?.updatedAt
                       ? `Обновлены ${new Date(state.geo.updatedAt).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}`
                       : state.geo?.bundled
@@ -132,6 +132,11 @@ export function Settings() {
             <Row title="Источник списков">
               <span className="field">runetfreedom (РКН + геоблок)</span>
             </Row>
+            {state.geo?.version && (
+              <Row title="Версия геобаз" hint={state.geo.waitingReconnect ? 'Будет применена при следующем подключении' : state.geo.reason || undefined}>
+                <span className="field" title={state.geo.version}>{state.geo.version.slice(0, 12)}</span>
+              </Row>
+            )}
           </Card>
         </div>
       </div>

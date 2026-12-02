@@ -12,7 +12,7 @@ class Core extends EventEmitter {
     this.binPath = binPath;
     this.service = service;
     this.workDir = workDir;
-    this.configPath = path.join(workDir, 'config.yaml');
+    this.geoDir = workDir;
     this.controller = { port: 9097, secret: crypto.randomBytes(12).toString('hex') };
     this.proc = null;
     this.procClosed = null;
@@ -25,13 +25,17 @@ class Core extends EventEmitter {
     return !!this.proc || !!this.remote;
   }
 
+  get configPath() {
+    return path.join(this.geoDir, 'config.yaml');
+  }
+
   /** Ядро запущено службой (с правами SYSTEM). */
   get viaService() {
     return !!this.remote;
   }
 
   writeConfig(yamlText) {
-    fs.mkdirSync(this.workDir, { recursive: true });
+    fs.mkdirSync(this.geoDir, { recursive: true });
     fs.writeFileSync(this.configPath, yamlText, 'utf8');
   }
 
@@ -57,7 +61,7 @@ class Core extends EventEmitter {
     if (this.running) return;
     if (this.service && (await this.service.ready())) return this.startViaService();
     if (!fs.existsSync(this.binPath)) throw new Error(`Не найдено ядро: ${this.binPath}`);
-    const proc = spawn(this.binPath, ['-d', this.workDir, '-f', this.configPath], { windowsHide: true });
+    const proc = spawn(this.binPath, ['-d', this.geoDir, '-f', this.configPath], { windowsHide: true });
     this.proc = proc;
     const out = { failure: '' };
     proc.stdout.on('data', (buf) => this.onOutput(buf, out));
@@ -81,7 +85,8 @@ class Core extends EventEmitter {
     // Служба запускает ядро в своей защищённой папке: передаём текст конфига, а гео-базы она копирует из workDir.
     const st = await this.service.request('start', {
       config: fs.readFileSync(this.configPath, 'utf8'),
-      geoDir: this.workDir,
+      geoDir: this.geoDir,
+      geoStrict: this.geoDir !== this.workDir,
       ownerPid: process.pid,
       since: Number.MAX_SAFE_INTEGER,
     }, 15000);
@@ -153,7 +158,7 @@ class Core extends EventEmitter {
     if (!this.running) return;
     if (this.remote) {
       // Ядро службы читает конфиг только из своей папки: сначала служба записывает туда новый текст.
-      const st = await this.service.request('config', { config: fs.readFileSync(this.configPath, 'utf8'), geoDir: this.workDir }, 15000);
+      const st = await this.service.request('config', { config: fs.readFileSync(this.configPath, 'utf8') }, 15000);
       await this.api('PUT', '/configs?force=true', { path: st.configPath || this.remote.configPath });
       return;
     }

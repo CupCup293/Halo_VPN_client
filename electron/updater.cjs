@@ -134,6 +134,7 @@ class Updater extends EventEmitter {
 
   download() {
     if (this.downloading) return this.downloading;
+    if (this.checking) return this.checking.then(() => this.download());
     if (this.state.status === 'ready') return Promise.resolve(this.state);
     const release = this.release;
     if (!release) return Promise.reject(new Error('Нет доступного обновления'));

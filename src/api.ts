@@ -167,7 +167,7 @@ export interface State {
   platform?: string;
   update?: UpdateState | null;
   /** Списки блокировок (гео-базы): когда обновлены, идёт ли обновление, последняя ошибка. */
-  geo?: { updatedAt: number | null; updating: boolean; error: string | null; bundled?: boolean };
+  geo?: { updatedAt: number | null; updating: boolean; error: string | null; bundled?: boolean; version?: string | null; reason?: string | null; waitingReconnect?: boolean };
   coreVersion: string;
   service: ServiceInfo;
   conflicts: Conflict[];

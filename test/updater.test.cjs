@@ -80,6 +80,12 @@ test('проверка, загрузка со сверкой SHA-256 и отка
   assert.equal(updater.state.status, 'ready');
   assert.deepEqual(fs.readFileSync(path.join(dir, 'Halo-Setup-2.0.0.exe')), payload);
 
+  const simultaneous = new Updater({ currentVersion: '1.6.0', repo: 'o/r', downloadDir: dir, getFetch: fakeFetch(routes), canInstall: true });
+  const checking = simultaneous.check();
+  const downloading = simultaneous.download();
+  assert.equal((await checking).status, 'available');
+  assert.equal((await downloading).status, 'ready');
+
   const broken = new Updater({
     currentVersion: '1.6.0', repo: 'o/r', downloadDir: fs.mkdtempSync(path.join(os.tmpdir(), 'halo-update-')), canInstall: true,
     getFetch: fakeFetch({ ...routes, 'https://dl/sum': { body: `${'0'.repeat(64)}  Halo-Setup-2.0.0.exe` } }),

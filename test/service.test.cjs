@@ -186,6 +186,10 @@ test('halo-service.exe запускает mihomo по команде', { skip: !
       await new Promise((r) => setTimeout(r, 200));
     }
     assert.equal(st2.running, false);
+    await assert.rejects(client.request('start', {
+      config: fs.readFileSync(core.configPath, 'utf8'), geoDir: core.workDir, geoStrict: true,
+    }), /Недоступен GeoIP\.dat/);
+    assert.equal((await client.request('status')).running, false);
   } finally {
     await core.stop();
     proc.stdin.end('\n');

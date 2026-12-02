@@ -5,8 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
-const { readCodes, REQUIRED } = require('../electron/geodata.cjs');
-const { GEO_MIRRORS } = require('../electron/geo-update.cjs');
+const { validateGeo, updateGeo, TARGET } = require('../electron/geo-update.cjs');
 
 const root = path.join(__dirname, '..');
 const MIHOMO_VERSION = 'v1.19.32';
@@ -30,27 +29,23 @@ async function download(urls) {
 
 async function fetchGeo() {
   const dir = path.join(root, 'resources', 'geo');
-  fs.mkdirSync(dir, { recursive: true });
-  for (const [kind, target] of [['geoip', 'GeoIP.dat'], ['geosite', 'GeoSite.dat']]) {
-    const file = path.join(dir, target);
-    const ok = (f) => {
-      const codes = readCodes(f);
-      return !!codes && REQUIRED[kind].every((c) => codes.has(c));
-    };
-    if (!force && fs.existsSync(file) && ok(file)) {
-      console.log(`geo: ${target} уже есть`);
-      continue;
+  const binPath = path.join(root, 'resources', process.platform === 'win32' ? 'core/mihomo.exe' : 'core-linux/mihomo');
+  if (!force) {
+    try {
+      await validateGeo(dir, binPath);
+      console.log('geo: встроенный комплект проверен');
+      return;
+    } catch (error) {
+      console.log(`geo: загружаю закреплённый комплект (${error.message})`);
     }
-    console.log(`geo: скачиваю ${target}`);
-    const data = await download(GEO_MIRRORS[kind]);
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, data);
-    if (!ok(tmp)) {
-      fs.rmSync(tmp, { force: true });
-      throw new Error(`${target}: в базе нет категорий ${REQUIRED[kind].join(', ')}`);
-    }
-    fs.renameSync(tmp, file);
-    console.log(`geo: ${target} — ${(data.length / 1e6).toFixed(1)} МБ`);
+  }
+  const stage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'halo-build-geo-'));
+  try {
+    const installed = await updateGeo(stage, fetch, { binPath });
+    fs.mkdirSync(dir, { recursive: true });
+    for (const file of Object.values(TARGET)) fs.copyFileSync(path.join(installed.dir, file), path.join(dir, file));
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
   }
 }
 
@@ -70,8 +65,8 @@ async function fetchLinuxCore() {
 }
 
 (async () => {
-  if (args.has('--geo') || ![...args].some((a) => a.startsWith('--') && a !== '--force')) await fetchGeo();
   if (args.has('--core-linux')) await fetchLinuxCore();
+  if (args.has('--geo') || ![...args].some((a) => a.startsWith('--') && a !== '--force')) await fetchGeo();
 })().catch((error) => {
   console.error(`fetch-resources: ${error.message}`);
   process.exit(1);
