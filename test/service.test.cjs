@@ -78,18 +78,30 @@ test('порт системного прокси проверяется пере
   await assert.rejects(freePort(server.address().port), { code: 'EADDRINUSE' });
 });
 
-test('ядро через службу: запуск, логи, остановка и падение', async () => {
+test('ядро через службу: запуск, логи, остановка и падение', { timeout: 15000 }, async (t) => {
   const dir = tmpDir();
+  let server;
+  let running = false;
   const api = http.createServer((req, res) => {
+    if (!running) return res.writeHead(503).end();
     if (req.url === '/traffic') return res.writeHead(200).write('{"up":1,"down":2}\n');
     res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"version":"fake"}');
   });
+  // Close each transport even if the shutdown assertion or core.stop() throws.
+  const close = (listener) => new Promise((resolve) => {
+    if (!listener?.listening) return resolve();
+    listener.close(resolve);
+    listener.closeAllConnections?.();
+  });
+  t.after(async () => {
+    await Promise.all([close(server), close(api)]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   await new Promise((r) => api.listen(0, '127.0.0.1', r));
 
-  let running = false;
   const cmds = [];
   const pipe = pipeName();
-  const server = await fakeService(pipe, (req) => {
+  server = await fakeService(pipe, (req) => {
     cmds.push(req);
     if (req.cmd === 'start') running = true;
     if (req.cmd === 'stop') running = false;
@@ -124,8 +136,6 @@ test('ядро через службу: запуск, логи, остановк
     assert.ok(!core.running);
   } finally {
     await core.stop();
-    server.close();
-    api.close();
   }
 });
 

@@ -6,6 +6,7 @@
   "private": true,
   "repository": "github:CupCup293/Halo_VPN_client",
   "scripts": {
+    "test:service-fixture": "node --test test/service.test.cjs",
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env VITE_DEV=1 electron .\"",
     "build": "npm run build:service && tsc --noEmit && vite build",
     "start": "electron .",
