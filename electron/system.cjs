@@ -3,7 +3,8 @@ const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createWindowsProxy } = require('./windows-proxy.cjs');
+const { createWindowsProxy, createProxyLeaseStorage } = require('./windows-proxy.cjs');
+const { windowsTokenIsElevated } = require('./windows-admin.cjs');
 const { windowsProxyBypass, linuxProxySettings } = require('./system-proxy-settings.cjs');
 
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
@@ -27,7 +28,14 @@ function setLinuxAutostart(on, command) {
   fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=Halo VPN\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`, 'utf8');
 }
 
-const setWindowsProxy = createWindowsProxy(run, INET_KEY, windowsProxyBypass);
+let setWindowsProxy = createWindowsProxy(run, INET_KEY, windowsProxyBypass);
+
+async function recoverWindowsProxy(userData) {
+  if (process.platform !== 'win32') return;
+  const file = path.join(userData, 'system-proxy-lease.json');
+  setWindowsProxy = createWindowsProxy(run, INET_KEY, windowsProxyBypass, createProxyLeaseStorage(fs.promises, file));
+  await setWindowsProxy(false);
+}
 
 async function setSystemProxy(enabled, port) {
   if (process.platform === 'linux') return linuxProxySettings(run, enabled, port);
@@ -36,12 +44,7 @@ async function setSystemProxy(enabled, port) {
 
 async function isAdmin() {
   if (process.platform !== 'win32') return process.getuid?.() === 0;
-  try {
-    await run('net', ['session']);
-    return true;
-  } catch {
-    return false;
-  }
+  return windowsTokenIsElevated(run);
 }
 
 async function hasLinuxTunCapability(executable) {
@@ -212,4 +215,4 @@ async function currentUplinks() {
   return bestUplinks(await currentAdapters());
 }
 
-module.exports = { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };
+module.exports = { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };

@@ -9,7 +9,7 @@ const { startConnection, waitForLocalListeners, shutdownConnection } = require('
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
@@ -679,6 +679,8 @@ async function connectNow() {
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   await restoreOwnedSystemProxy();
+  // Do not reuse a still-owned core after an unconfirmed previous shutdown.
+  if (core.running) await core.stop();
   const s = store.data.settings;
   validateExitRules(store.data, s);
   if (s.tun && !(await canTun())) throw needAdminError();
@@ -1877,7 +1879,15 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
-  store = new Store(app.getPath('userData'));
+  const userData = app.getPath('userData');
+  let proxyRecoveryError;
+  try {
+    await recoverWindowsProxy(userData);
+  } catch (error) {
+    proxySetByUs = true; // Allow the normal cleanup loop and connect retry to try again.
+    proxyRecoveryError = error.message;
+  }
+  store = new Store(userData);
   if (store.recovered) {
     setTimeout(() => notify(APP_NAME, `Файл настроек был повреждён и сброшен. Копия сохранена: ${store.recovered}`), 3000);
   }
@@ -1909,6 +1919,7 @@ app.whenReady().then(async () => {
 
   registerIpc();
   createWindow();
+  if (proxyRecoveryError) notify(APP_NAME, `Не удалось восстановить системный прокси: ${proxyRecoveryError}`);
   tray = new Tray(nativeImage.createFromBuffer(circlePng(32, false)).resize({ width: 16, height: 16 }));
   tray.on('click', showWindow);
   updateTray();
