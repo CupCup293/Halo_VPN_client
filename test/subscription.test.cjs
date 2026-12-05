@@ -125,3 +125,20 @@ test('incomplete VMess and VLESS nodes do not survive import alongside valid nod
   ].join('\n');
   assert.deepEqual(parseSubscription(body).proxies.map((p) => p.name), ['good-id', 'normal']);
 });
+
+test('Clash YAML and JSON assign the same name to an otherwise valid unnamed server', () => {
+  const node = { type: 'ss', server: 'node.example', port: 443, cipher: 'aes-128-gcm', password: 'test' };
+  const fromJson = parseSubscription(JSON.stringify({ proxies: [node] })).proxies;
+  const fromYaml = parseSubscription('proxies:\n  - ' + JSON.stringify(node)).proxies;
+  assert.equal(fromYaml.length, 1);
+  assert.equal(fromYaml[0].name, 'node.example:443');
+  assert.deepEqual(fromYaml, fromJson);
+});
+
+test('broken quota headers do not manufacture unlimited traffic or invalid numbers', () => {
+  assert.equal(parseUserInfo('total=unavailable; expire=unknown'), null);
+  assert.equal(parseUserInfo('total=100; upload=9999999999999999999999'), null);
+  assert.equal(parseUserInfo('total=100; expire=8640000000001'), null);
+  assert.equal(parseUserInfo('custom=12'), null);
+  assert.deepEqual(parseUserInfo('total=0; expire=0'), { total: 0, expire: 0, upload: 0, download: 0 });
+});

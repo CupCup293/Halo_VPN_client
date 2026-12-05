@@ -54,7 +54,10 @@ export function Settings() {
                 onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
                 onBlur={() => {
                   const n = Number(port);
-                  if (port !== null && n > 1023 && n < 65536) set({ mixedPort: n });
+                  if (port !== null) {
+                    if (n < 1024 || n > 65535) toast('Порт должен быть от 1024 до 65535');
+                    else if (n !== s.mixedPort) set({ mixedPort: n });
+                  }
                   setPort(null);
                 }}
               />
@@ -90,7 +93,8 @@ export function Settings() {
                 title={state.geo?.unavailable ? geoHint : undefined}
                 onChange={(e) => setDoh(e.target.value)}
                 onBlur={() => {
-                  if (doh && /^https:\/\//.test(doh)) set({ doh });
+                  const input = doh?.trim();
+                  if (input !== undefined && input !== s.doh) set({ doh: input });
                   setDoh(null);
                 }}
               />
@@ -172,11 +176,33 @@ export function Settings() {
 function CoreLogs() {
   const [open, setOpen] = useState(false);
   const [lines, setLines] = useState<{ t: number; line: string }[]>([]);
+  const [historyFailed, setHistoryFailed] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
-    halo.call<{ t: number; line: string }[]>('core:logs').then((l) => setLines(l.slice(-200)));
-    return halo.onLog((l) => setLines((prev) => [...prev.slice(-199), l]));
+    let closed = false;
+    let pending: { t: number; line: string }[] | null = [];
+    setHistoryFailed(false);
+    const off = halo.onLog((entry) => {
+      if (closed) return;
+      if (pending) pending = [...pending.slice(-199), entry];
+      setLines((prev) => [...prev.slice(-199), entry]);
+    });
+    halo.call<{ t: number; line: string }[]>('core:logs').then((history) => {
+      if (closed || !pending) return;
+      const previous = history.slice(-200);
+      let overlap = Math.min(previous.length, pending.length);
+      while (overlap && !pending.slice(0, overlap).every((entry, index) => {
+        const known = previous[previous.length - overlap + index];
+        return entry.t === known.t && entry.line === known.line;
+      })) overlap--;
+      setLines([...previous, ...pending.slice(overlap)].slice(-200));
+      pending = null;
+    }).catch(() => {
+      pending = null;
+      if (!closed) setHistoryFailed(true);
+    });
+    return () => { closed = true; off(); };
   }, [open]);
   useEffect(() => {
     box.current?.scrollTo({ top: box.current.scrollHeight });
@@ -192,7 +218,8 @@ function CoreLogs() {
       </div>
       <Collapse open={open}>
         <div className="card logs" ref={box}>
-          {lines.length ? lines.map((l, i) => <div key={i} className={/level=(error|fatal)/.test(l.line) ? 'orange' : /level=warn/.test(l.line) ? 'accent' : ''}>{clean(l.line)}</div>) : <span className="muted">Пусто — ядро ещё не запускалось</span>}
+          {historyFailed && <div className="muted">Не удалось загрузить предыдущие записи. Новые появятся здесь.</div>}
+          {lines.length ? lines.map((l, i) => <div key={i} className={/level=(error|fatal)/.test(l.line) ? 'orange' : /level=warn/.test(l.line) ? 'accent' : ''}>{clean(l.line)}</div>) : !historyFailed && <span className="muted">Пусто — ядро ещё не запускалось</span>}
         </div>
       </Collapse>
     </div>

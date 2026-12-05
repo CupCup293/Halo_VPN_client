@@ -474,13 +474,20 @@ function networkEvents(events) {
 }
 
 function readConnections() {
-  if (!connectionRead) connectionRead = sampleConnections().finally(() => { connectionRead = null; });
-  return connectionRead;
+  if (!connected || !core.running) return Promise.resolve({ connections: [] });
+  if (connectionRead) return connectionRead.promise;
+  const request = { promise: null };
+  connectionRead = request;
+  request.promise = sampleConnections(request).finally(() => {
+    if (connectionRead === request) connectionRead = null;
+  });
+  return request.promise;
 }
 
-async function sampleConnections() {
-  if (!core.running) return { connections: [] };
+async function sampleConnections(request) {
   const result = await core.api('GET', '/connections');
+  // An old poll must not write observations or traffic after the VPN reconnects.
+  if (!connected || !core.running || connectionRead !== request) return { connections: [] };
   const seen = new Map();
   for (const connection of result?.connections || []) {
     const process = connectionProcess(connection);
@@ -729,6 +736,7 @@ async function connectNow() {
 
 /** Сбрасывает всё, что относится к текущему подключению. */
 function resetSession() {
+  connectionRead = null;
   activeObservations.clear();
   trafficBaseline.clear();
   if (trafficDirty) {
@@ -806,11 +814,29 @@ async function selectProfile(id) {
   if (id !== MERGED && !store.data.profiles.some((item) => item.id === id)) throw new Error('Подписка не найдена');
   if (id === MERGED && store.data.profiles.length < 2) throw new Error('Добавьте хотя бы две подписки');
   if (store.data.activeProfileId === id) return;
+  const previous = store.data.activeProfileId;
+  const previousNode = currentNode;
   store.data.activeProfileId = id;
-  store.save();
   currentNode = null;
-  await applyConfig().catch(() => {});
-  await applySelectedNode().catch(() => {});
+  try {
+    await applyConfig();
+    await applySelectedNode();
+    store.save();
+  } catch (error) {
+    store.data.activeProfileId = previous;
+    currentNode = previousNode;
+    try {
+      await applyConfig();
+      await applySelectedNode();
+      store.save();
+    } catch (restoreError) {
+      currentNode = null;
+      broadcast();
+      throw new Error(`Не удалось переключить подписку: ${error.message}. Ошибка восстановления: ${restoreError.message}`, { cause: error });
+    }
+    broadcast();
+    throw new Error(`Не удалось переключить подписку: ${error.message}`, { cause: error });
+  }
   broadcast();
   if (connected && id === MERGED) scanSubscriptions().catch(() => {});
 }
@@ -999,16 +1025,23 @@ async function guardProxy() {
 
 /** Предупреждения о подписке: срок < 3 дней, трафика < 10%. Не чаще раза в сутки. */
 function checkSubscriptionAlerts() {
+  const now = Date.now();
   for (const p of store.data.profiles) {
     const u = p.usage;
     if (!u) continue;
     const alerts = [];
-    if (u.expire && u.expire > Date.now() && u.expire - Date.now() < 3 * 864e5) alerts.push(`«${p.name}» закончится ${new Date(u.expire).toLocaleDateString('ru-RU')}`);
-    if (u.total && u.total - u.upload - u.download < u.total * 0.1) alerts.push(`В «${p.name}» осталось меньше 10% трафика`);
-    for (const a of alerts) {
-      if (Date.now() - (notified.get(a) || 0) > 864e5) {
-        notified.set(a, Date.now());
-        notify('Подписка', a);
+    if (u.expire && u.expire > now && u.expire - now < 3 * 864e5) {
+      alerts.push(['expire', `«${p.name}» закончится ${new Date(u.expire).toLocaleDateString('ru-RU')}`]);
+    }
+    if (u.total && u.total - u.upload - u.download < u.total * 0.1) {
+      alerts.push(['quota', `В «${p.name}» осталось меньше 10% трафика`]);
+    }
+    for (const [reason, message] of alerts) {
+      const key = `${p.id}:${reason}`;
+      const last = notified.get(key);
+      if (last === undefined || now - last >= 864e5) {
+        notified.set(key, now);
+        notify('Подписка', message);
       }
     }
   }
@@ -1455,12 +1488,14 @@ function registerIpc() {
       store.data.activeProfileId = store.data.profiles[0]?.id || null;
     }
     delete subscriptionScores[id];
+    notified.delete(`${id}:quota`);
+    notified.delete(`${id}:expire`);
     if (preferredSubscription === id) preferredSubscription = null;
     store.save();
     await applyConfig().catch(() => {});
     broadcast();
   }));
-  handle('profile:select', selectProfile);
+  handle('profile:select', (id) => serial(() => selectProfile(id)));
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
   handle('routing:preview', (id) => {
@@ -2009,12 +2044,9 @@ app.whenReady().then(async () => {
       checkingWifi = false;
     }
   }, 3000);
-  let observing = false;
   setInterval(async () => {
-    if (!connected || observing) return;
-    observing = true;
+    if (!connected || connectionRead) return;
     try { await readConnections(); } catch { /* ядро может переподключаться */ }
-    finally { observing = false; }
   }, 1000);
   // Статистика трафика: файл состояния целиком (со всеми подписками) пишем не чаще раза в 5 минут;
   // при отключении и выходе она сохраняется сразу.

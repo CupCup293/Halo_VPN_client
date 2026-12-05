@@ -5,6 +5,51 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { latestManifest, manifestRequestError, manifestRetryMessage, MANIFEST } = require('../electron/geo-update.cjs');
 
+const repo = 'runetfreedom/russia-v2ray-rules-dat';
+const refUrl = `https://github.com/${repo}.git/info/refs?service=git-upload-pack`;
+const pkt = (line) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, '0') + line;
+const advertisement = (...lines) => new Response(pkt('# service=git-upload-pack\n') + '0000' +
+  lines.map(pkt).join('') + '0000', { headers: { 'content-type': 'application/x-git-upload-pack-advertisement' } });
+
+test('geo checks use Git discovery, not REST, and pin both checksum files to the same revision', async () => {
+  const version = 'a'.repeat(40);
+  const hash = '1'.repeat(64);
+  const calls = [];
+  const result = await latestManifest(async (url, options) => {
+    calls.push(url);
+    assert.equal(options.redirect, 'error');
+    if (url === refUrl) return advertisement(`${'b'.repeat(40)} refs/heads/release-extra\n`,
+      `${version} refs/heads/release\n`);
+    if (new URL(url).hostname === 'api.github.com') return new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+    return new Response(hash + '  file.dat\n');
+  });
+  assert.deepEqual(result, { version, sha256: { geoip: hash, geosite: hash } });
+  assert.deepEqual(calls, [refUrl, ...['geoip', 'geosite'].map((name) =>
+    `https://raw.githubusercontent.com/${repo}/${version}/${name}.dat.sha256sum`)]);
+});
+
+test('an unchanged Git release ref does not fetch checksum files again', async () => {
+  let calls = 0;
+  const current = { version: 'a'.repeat(40), sha256: { geoip: 'b'.repeat(64), geosite: 'c'.repeat(64) } };
+  const manifest = await latestManifest(async (url) => {
+    calls++;
+    assert.equal(url, refUrl);
+    return advertisement(`${current.version} refs/heads/release\n`);
+  }, current);
+  assert.equal(manifest, current);
+  assert.equal(calls, 1);
+});
+
+test('missing or duplicate exact refs are rejected before fetching files', async () => {
+  const line = `${'b'.repeat(40)} refs/heads/release\n`;
+  for (const lines of [[], [line, line]]) {
+    await assert.rejects(latestManifest(async (url) => {
+      assert.equal(url, refUrl);
+      return advertisement(...lines);
+    }), (error) => error.geoDiagnostic.stage === 'revision' && error.geoDiagnostic.reason === 'invalid');
+  }
+});
+
 test('ordinary 403 is identified as denied, not assumed to be rate limiting', async () => {
   const fetch = async () => new Response('', { status: 403 });
   await assert.rejects(latestManifest(fetch), (error) => /HTTP 403/.test(error.message) && error.retryAt === undefined);
@@ -46,7 +91,7 @@ test('cooldown preserves the verified existing pair and suppresses repeated mani
 
 test('an error at checksum stage carries only safe manifest diagnostic fields', async () => {
   const fetch = async (url) => {
-    if (new URL(url).hostname === 'api.github.com') return Response.json({ sha: 'b'.repeat(40) });
+    if (url === refUrl) return advertisement(`${'b'.repeat(40)} refs/heads/release\n`);
     return new Response('body must not be copied: secret=private', { status: 403 });
   };
   await assert.rejects(latestManifest(fetch), (error) => {

@@ -124,6 +124,35 @@ function releaseInfo(release, { offline = false } = {}) {
   };
 }
 
+// The public latest-release permalink is not the REST API. Never follow a version from HTML
+// or a different repository: accept only GitHub's canonical stable tag redirect.
+async function publicRelease(doFetch, repo, current, { offline, canInstall, signal }) {
+  const base = `https://github.com/${repo}/releases`;
+  const response = await doFetch(`${base}/latest`, { method: 'HEAD', signal, redirect: 'follow', cache: 'no-store' });
+  if (!response.ok) throw httpIssue(response);
+  cancelBody(response);
+  const prefix = `${base}/tag/`;
+  const final = response.url;
+  const tag = final?.startsWith(prefix) ? final.slice(prefix.length) : '';
+  if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул адрес стабильного релиза.');
+  const version = parseVersion(tag).join('.');
+  const info = { version, page: final, notes: '', publishedAt: 0, installer: null, checksumUrl: null };
+  if (!canInstall || compareVersions(version, current) <= 0) return info;
+  const name = `Halo-Setup-${version}${offline ? '-Offline' : ''}.exe`;
+  const url = `${base}/download/${tag}/${name}`;
+  const checksumUrl = `${url}.sha256`;
+  const files = await Promise.all([url, checksumUrl].map(async (asset) => {
+    const result = await doFetch(asset, { method: 'HEAD', signal, redirect: 'follow', cache: 'no-store' });
+    cancelBody(result);
+    return result;
+  }));
+  if (files.every((file) => file.ok)) {
+    info.installer = { name, url, size: Number(files[0].headers.get('content-length')) || 0 };
+    info.checksumUrl = checksumUrl;
+  }
+  return info;
+}
+
 /**
  * Состояние для интерфейса: { status, current, latest?, notes?, page?, progress?, error?, checkedAt?, diagnostic? }
  * status: idle | checking | latest | available | downloading | ready | error
@@ -149,6 +178,7 @@ class Updater extends EventEmitter {
     this.file = null;
     this.expectedSha256 = null;
     this.checking = null;
+    this.apiRetryAt = 0;
     this.downloading = null;
   }
 
@@ -172,13 +202,29 @@ class Updater extends EventEmitter {
     try {
       if (!this.repo) throw new UpdateIssue('MISSING_REPOSITORY', 'Не указан репозиторий для обновлений.');
       const doFetch = await this.getFetch();
-      const res = await doFetch(`https://api.github.com/repos/${this.repo}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Halo-VPN-Updater' },
-        signal,
-        cache: 'no-store',
-      });
-      if (!res.ok) throw httpIssue(res);
-      const info = releaseInfo(await res.json(), { offline: this.offline });
+      let info;
+      const fromPublicRelease = () => publicRelease(doFetch, this.repo, this.state.current,
+        { offline: this.offline, canInstall: this.canInstall, signal });
+      if (Date.now() < this.apiRetryAt) {
+        info = await fromPublicRelease();
+      } else {
+        const res = await doFetch(`https://api.github.com/repos/${this.repo}/releases/latest`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Halo-VPN-Updater' },
+          signal,
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          info = releaseInfo(await res.json(), { offline: this.offline });
+        } else {
+          const problem = httpIssue(res);
+          // Only a confirmed exhausted REST quota. A rejection or a Retry-After still stops the check.
+          if (problem.code !== 'HTTP_RATE_LIMIT' || res.headers.get('x-ratelimit-remaining') !== '0' ||
+              res.headers.get('retry-after')) throw problem;
+          const reset = Number(res.headers.get('x-ratelimit-reset')) * 1000;
+          this.apiRetryAt = Math.max(Date.now() + 60000, Number.isFinite(reset) ? reset : 0);
+          info = await fromPublicRelease();
+        }
+      }
       if (!info) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул сведения о стабильном релизе.');
       const comparison = compareVersions(info.version, this.state.current);
       if (comparison === null) throw new UpdateIssue('INVALID_VERSION', 'Не удалось определить установленную версию.');

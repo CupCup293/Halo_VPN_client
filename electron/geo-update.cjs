@@ -8,6 +8,7 @@ const { pipeline } = require('node:stream/promises');
 const { createReadStream, createWriteStream } = require('node:fs');
 const { readCodes, REQUIRED } = require('./geodata.cjs');
 const MANIFEST = require('./geo-manifest.json');
+const { releaseRevision } = require('./geo-revision.cjs');
 
 const REPO = 'runetfreedom/russia-v2ray-rules-dat';
 const TARGET = { geoip: 'GeoIP.dat', geosite: 'GeoSite.dat' };
@@ -207,6 +208,7 @@ async function latestManifest(fetchImpl, current) {
         { geoDiagnostic: { stage, host, checkedAt, reason, code } });
     }
     if (!response.ok) {
+      response.body?.cancel().catch(() => {});
       const error = manifestRequestError(response, checkedAt);
       const remaining = response.headers?.get('x-ratelimit-remaining')?.trim();
       const reason = error.retryAt ? 'rate-limit' : response.status === 403 ? 'denied' : 'http';
@@ -217,15 +219,13 @@ async function latestManifest(fetchImpl, current) {
     try {
       return await parse(response);
     } catch (cause) {
-      throw Object.assign(new Error('GitHub вернул неверный формат манифеста геобаз', { cause }),
-        { geoDiagnostic: { stage, host, checkedAt, reason: 'invalid', status: response.status } });
+      const timedOut = signal.aborted;
+      throw Object.assign(new Error(timedOut ? 'Истекло время запроса манифеста геобаз' : 'GitHub вернул неверный формат манифеста геобаз', { cause }),
+        { geoDiagnostic: { stage, host, checkedAt, reason: timedOut ? 'timeout' : 'invalid', status: response.status } });
     }
   };
-  const version = await get(`https://api.github.com/repos/${REPO}/commits/release`, 'revision', async (response) => {
-    const { sha } = await response.json();
-    if (!REVISION.test(sha || '')) throw new Error('Неверная версия манифеста геобаз');
-    return sha;
-  });
+  const version = await get(`https://github.com/${REPO}.git/info/refs?service=git-upload-pack`, 'revision',
+    (response) => releaseRevision(response, signal));
   if (current?.version === version) return current;
   if (MANIFEST.version === version) return MANIFEST;
   const hashes = await Promise.all(KINDS.map(async (kind) => {

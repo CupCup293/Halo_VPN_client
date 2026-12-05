@@ -377,7 +377,7 @@ function parseBody(text) {
   }
   if (/^\s*(proxies|proxy-groups|port|mixed-port)\s*:/m.test(body)) {
     const doc = yaml.load(body) || {};
-    return { proxies: (doc.proxies || []).filter((p) => p && p.name && p.type), format: 'Clash YAML' };
+    return { proxies: Array.isArray(doc.proxies) ? doc.proxies : [], format: 'Clash YAML' };
   }
   if (/^[a-z0-9]+:\/\//im.test(body)) return { proxies: parseLinks(body), format: 'Ссылки' };
   if (looksBase64(body)) {
@@ -390,17 +390,19 @@ function parseBody(text) {
 /** subscription-userinfo: upload=…; download=…; total=…; expire=… */
 function parseUserInfo(header) {
   if (!header) return null;
-  const info = {};
+  const known = new Set(['upload', 'download', 'total', 'expire']);
+  const info = { upload: 0, download: 0, total: 0, expire: 0 };
+  let found = false;
   for (const part of header.split(';')) {
-    const [k, v] = part.split('=').map((s) => s && s.trim());
-    if (k && v && /^\d+$/.test(v)) info[k] = Number(v);
+    const [k, v, extra] = part.split('=').map((s) => s.trim());
+    if (!known.has(k)) continue;
+    const value = Number(v);
+    if (extra !== undefined || !/^\d+$/.test(v || '') || !Number.isSafeInteger(value) ||
+        (k === 'expire' && value > 8640000000000)) return null;
+    info[k] = k === 'expire' ? value * 1000 : value;
+    found = true;
   }
-  return {
-    upload: info.upload || 0,
-    download: info.download || 0,
-    total: info.total || 0,
-    expire: info.expire ? info.expire * 1000 : 0,
-  };
+  return found ? info : null;
 }
 
 function decodeTitle(v) {
