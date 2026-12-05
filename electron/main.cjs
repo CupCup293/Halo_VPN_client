@@ -22,6 +22,7 @@ const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
+const { buildBasicConfig } = require('./geo-basic.cjs');
 const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
@@ -52,6 +53,8 @@ let configQueue = Promise.resolve();
 let geoState = { updating: false, error: null };
 let geoRun = null;
 let installedGeo = null;
+let runningWithoutGeo = false;
+let bundledGeoFailed = false;
 let geoCheckedAt = 0;
 let crashRecoveryAttempt = 0;
 const CRASH_RETRY_DELAYS = [1000, 3000, 10000];
@@ -123,6 +126,7 @@ function publicState() {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
       reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
       updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+      unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
     coreVersion: 'mihomo 1.19',
     service: serviceInfo,
@@ -191,7 +195,7 @@ function currentConfig() {
   const appRules = store.data.appRules;
   const context = routingContext(profile);
   const rules = effectiveRules(store.data);
-  return withAvailableGeo(buildConfig({
+  const options = {
       proxies: profile ? profile.proxies : [],
       preferredSubscription: profile?.id === MERGED ? preferredSubscription : null,
       selectedNode: selectedNodeFor(profile),
@@ -210,24 +214,49 @@ function currentConfig() {
       probePorts,
       exitPorts: rules.some((rule) => rule.action === 'vpn' && rule.vpnExit?.mode === 'country') ? exitPorts : [],
       killSwitch: process.platform === 'win32' && appRules.some((rule) => rule.killSwitch),
-  }));
+  };
+  return runningWithoutGeo ? buildBasicConfig(options) : withAvailableGeo(buildConfig(options));
 }
 
 const geoRoot = () => path.join(core.workDir, 'geo-sets');
 
-/** Перед запуском ядра базы должны быть на месте: вшитые (Offline-версия) или скачанные Halo. */
+function geoUnavailable() {
+  return process.platform === 'win32' && (connected
+    ? runningWithoutGeo
+    : !installedGeo && (!bundledGeo() || bundledGeoFailed));
+}
+
+/** Windows can start ordinary VPN before optional geodata is downloaded. */
 async function ensureGeo() {
+  runningWithoutGeo = false;
   try {
     installedGeo = await selectGeo(geoRoot());
+    if (!installedGeo && process.platform === 'win32') {
+      if (bundledGeo() && !bundledGeoFailed) {
+        try {
+          await refreshGeo({ initial: true, bundledOnly: true });
+        } catch {
+          bundledGeoFailed = true;
+        }
+      }
+      if (!installedGeo) {
+        core.geoDir = core.workDir; // The Windows service accepts an optional pair from this path.
+        runningWithoutGeo = true;
+        return;
+      }
+    }
     if (!installedGeo) await refreshGeo({ initial: true });
     core.geoDir = installedGeo.dir;
   } catch (error) {
-    throw new Error(`Не удалось скачать списки блокировок: ${error.message}. Проверьте интернет или установите Halo-Setup-Offline — в нём списки уже внутри`);
+    throw new Error(`Не удалось подготовить геобазы: ${error.message}`);
   }
 }
 
 function withAvailableGeo(cfg) {
   const geo = geodata.available(core.geoDir);
+  if (process.platform === 'win32' && store.data.settings.adblock && geo.geosite && !geo.geosite.has('category-ads-all')) {
+    throw new Error('В установленных геобазах нет списка блокировки рекламы. Обновите геобазы или явно выключите блокировку рекламы.');
+  }
   cfg.rules = geodata.filterRules(cfg.rules, geo).rules;
   cfg.dns['nameserver-policy'] = filterNameserverPolicy(cfg.dns['nameserver-policy'], geo.geosite);
   return cfg;
@@ -247,7 +276,7 @@ function geoNetworkFetch() {
 }
 
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
-function refreshGeo({ initial = false } = {}) {
+function refreshGeo({ initial = false, bundledOnly = false } = {}) {
   if (geoRun) return geoRun;
   geoState = { updating: true, error: null };
   broadcast();
@@ -261,6 +290,7 @@ function refreshGeo({ initial = false } = {}) {
         try {
           installedGeo = await installBundledGeo(geoRoot(), resource('geo'), options);
         } catch (error) {
+          if (bundledOnly) throw error;
           installedGeo = await updateGeo(geoRoot(), await geoNetworkFetch(), options);
           installedGeo.reason = ['Встроенный комплект повреждён', installedGeo.reason].filter(Boolean).join(' / ');
         }
@@ -1074,13 +1104,15 @@ function updateTray() {
     notify(APP_NAME, error.message);
   });
   const setMode = (mode) => traySettings({ mode });
+  const noGeo = geoUnavailable();
+  const noGeoSuffix = noGeo ? ' (нужны геобазы)' : '';
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: connected ? 'Отключить' : 'Подключить', click: toggle },
       { type: 'separator' },
-      { label: 'Только заблокированное', type: 'radio', checked: s.mode === 'blocked', click: () => setMode('blocked') },
-      { label: 'Всё, кроме РФ', type: 'radio', checked: s.mode === 'except-ru', click: () => setMode('except-ru') },
-      { label: 'Весь трафик', type: 'radio', checked: s.mode === 'global', click: () => setMode('global') },
+      { label: 'Только заблокированное' + noGeoSuffix, type: 'radio', enabled: !noGeo, checked: !noGeo && s.mode === 'blocked', click: () => setMode('blocked') },
+      { label: 'Всё, кроме РФ' + noGeoSuffix, type: 'radio', enabled: !noGeo, checked: !noGeo && s.mode === 'except-ru', click: () => setMode('except-ru') },
+      { label: noGeo && connected ? 'Весь трафик (без геобаз)' : 'Весь трафик', type: 'radio', checked: (noGeo && connected) || s.mode === 'global', click: () => setMode('global') },
       { type: 'separator' },
       {
         label: 'Сервер',

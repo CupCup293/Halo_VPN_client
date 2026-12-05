@@ -10,7 +10,8 @@ const path = require('node:path');
 const { mergedSubscription, MERGED } = require('../electron/subscription-pool.cjs');
 const { updateGeo, filterNameserverPolicy, GEO_MIRRORS, installBundledGeo, selectGeo, TARGET } = require('../electron/geo-update.cjs');
 const geodata = require('../electron/geodata.cjs');
-const { buildConfig, toYaml } = require('../electron/config.cjs');
+const { buildConfig, toYaml, VPN } = require('../electron/config.cjs');
+const { buildBasicConfig } = require('../electron/geo-basic.cjs');
 const { Core } = require('../electron/core.cjs');
 const { waitForLocalListeners } = require('../electron/connection-start.cjs');
 const { freePort } = require('../electron/network-diagnostics.cjs');
@@ -43,6 +44,28 @@ const root = path.join(__dirname, '..');
 const bin = process.platform === 'win32' ? path.join(root, 'resources', 'core', 'mihomo.exe') : path.join(root, 'resources', 'core-linux', 'mihomo');
 const geoDir = path.join(root, 'resources', 'geo');
 const runnable = fs.existsSync(bin) && fs.existsSync(path.join(geoDir, 'GeoSite.dat')) && (process.platform === 'win32' || process.platform === 'linux');
+
+test('mihomo starts ordinary VPN in an empty directory without geodata', {
+  skip: !fs.existsSync(bin) && 'нет ядра', timeout: 15000,
+}, async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-basic-vpn-'));
+  const core = new Core({ binPath: bin, workDir: work });
+  t.after(async () => { await core.stop(); fs.rmSync(work, { recursive: true, force: true }); });
+  core.controller.port = await freePort();
+  const mixedPort = await freePort();
+  const cfg = buildBasicConfig({
+    proxies: [{ name: 'Stub upstream', type: 'http', server: '127.0.0.1', port: 9 }],
+    settings: { mode: 'blocked', mixedPort }, controller: core.controller,
+    userSites: [{ domain: 'blocked.example', action: 'block' }],
+  });
+  core.writeConfig(toYaml(cfg));
+  await core.start();
+  await waitForLocalListeners(core, [mixedPort]);
+  const { rules } = await core.api('GET', '/rules');
+  assert.equal(rules.at(-1).proxy, VPN);
+  assert.ok(rules.some((rule) => rule.payload === 'blocked.example' && rule.proxy === 'REJECT'));
+  for (const name of Object.values(TARGET)) assert.ok(!fs.existsSync(path.join(work, name)));
+});
 
 test('геобазы: резервное зеркало, отказ второй загрузки и откат всей пары', {
   skip: !runnable && 'нет ядра или встроенного комплекта', timeout: 60000,
@@ -208,7 +231,7 @@ test('локальный прокси Kill Switch идёт через узел �
     cfg['proxy-groups'].pop();
     cfg.dns.enable = false;
     core.writeConfig(toYaml(cfg));
-    function request(target = '/', keepOpen = false) {
+    function request(target = '/', keepOpen = false, timeout = 3500) {
       return new Promise((resolve, reject) => {
         const req = http.get({
           host: '127.0.0.1', port, path: `http://127.0.0.1:9${target}`,
@@ -227,12 +250,26 @@ test('локальный прокси Kill Switch идёт через узел �
           res.on('error', reject);
         });
         req.on('error', reject);
-        req.setTimeout(3500, () => req.destroy(new Error('таймаут прокси')));
+        req.setTimeout(timeout, () => req.destroy(new Error('таймаут прокси')));
       });
+    }
+    // The listener can accept TCP while mihomo is still loading providers with
+    // external tunnel traffic suspended. Verify the actual fixture route before
+    // opening each stream; never retry the failure assertions below.
+    async function assertProtectedRouteReady() {
+      const deadline = Date.now() + 3000;
+      const expected = { status: 200, body: 'via-halo\n' };
+      let result;
+      do {
+        result = await request('/', false, Math.max(1, deadline - Date.now()));
+        if (result.status !== 502 || !core.running || Date.now() >= deadline) break;
+        await wait(50);
+      } while (Date.now() < deadline);
+      assert.deepEqual(result, expected);
     }
     await core.start();
     await waitForLocalListeners(core, [port]);
-    assert.deepEqual(await request(), { status: 200, body: 'via-halo\n' });
+    await assertProtectedRouteReady();
     const live = await request('/stream', true);
     assert.equal(live.status, 200);
     await core.stop();
@@ -240,6 +277,7 @@ test('локальный прокси Kill Switch идёт через узел �
     await assert.rejects(request(), { code: 'ECONNREFUSED' });
     await core.start();
     await waitForLocalListeners(core, [port]);
+    await assertProtectedRouteReady();
     const liveBeforeCrash = await request('/stream', true);
     assert.equal(liveBeforeCrash.status, 200);
     const exited = once(core, 'exit');
