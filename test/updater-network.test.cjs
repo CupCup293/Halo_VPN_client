@@ -47,7 +47,7 @@ test('404 is a failed check; HTTP denials and rate limits are distinct with no r
   const cases = [
     [404, {}, 'HTTP_404'],
     [403, {}, 'HTTP_403'],
-    [403, { 'x-ratelimit-remaining': '0' }, 'HTTP_RATE_LIMIT'],
+    [403, { 'x-ratelimit-remaining': '0', 'retry-after': '120' }, 'HTTP_RATE_LIMIT'],
     [429, {}, 'HTTP_RATE_LIMIT'],
     [407, {}, 'HTTP_407'],
     [451, {}, 'HTTP_451'],
@@ -64,6 +64,58 @@ test('404 is a failed check; HTTP denials and rate limits are distinct with no r
     assert.equal(u.state.error.includes('should-not-leak'), false);
     assert.deepEqual(urls, [api]);
   }
+});
+
+const latestPage = 'https://github.com/example/halo/releases/latest';
+const quota = () => new Response(null, { status: 403, headers: {
+  'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.ceil(Date.now() / 1000) + 100),
+} });
+const webResponse = (url, options) => {
+  const response = new Response(null, options);
+  Object.defineProperty(response, 'url', { value: url });
+  return response;
+};
+
+test('an exhausted REST quota resolves the stable public release on the same configured fetch for both editions', async () => {
+  for (const offline of [false, true]) {
+    const requests = [];
+    const name = 'Halo-Setup-2.0.1' + (offline ? '-Offline' : '') + '.exe';
+    const u = updaterFor({ offline, fetch: async (url, options) => {
+      requests.push([url, options.method, options.signal]);
+      if (url === api) return quota();
+      if (url === latestPage) return webResponse(releasePage);
+      assert.ok([assetPath + name, assetPath + name + '.sha256'].includes(url));
+      return webResponse('https://release-assets.githubusercontent.com/file');
+    } });
+    assert.equal((await u.check()).canInstall, true);
+    assert.equal(u.release.installer.name, name);
+    assert.equal(u.release.checksumUrl, assetPath + name + '.sha256');
+    assert.ok(requests.slice(1).every(([, method, signal]) => method === 'HEAD' && signal === requests[0][2]));
+    await u.check();
+    assert.equal(requests.filter(([url]) => url === api).length, 1);
+  }
+});
+
+test('public discovery does not accept a foreign repo or prerelease URL', async () => {
+  for (const page of [releasePage.replace('/example/', '/other/'), releasePage + '-beta.1', releasePage + '?query=x']) {
+    const u = updaterFor({ fetch: async (url) => {
+      if (url === api) return quota();
+      assert.equal(url, latestPage);
+      return webResponse(page);
+    } });
+    await assert.rejects(u.check(), /стабильного релиза/);
+    assert.equal(u.state.diagnostic.code, 'INVALID_RELEASE');
+  }
+});
+
+test('a missing checksum leaves only the public release page, never auto-install', async () => {
+  const u = updaterFor({ fetch: async (url) => url === api ? quota()
+    : url === latestPage ? webResponse(releasePage) : webResponse(url, { status: url.endsWith('.sha256') ? 404 : 200 }) });
+  const status = await u.check();
+  assert.equal(status.status, 'available');
+  assert.equal(status.page, releasePage);
+  assert.equal(status.canInstall, false);
+  await assert.rejects(u.download(), /контрольной суммы/);
 });
 
 test('a failed recheck invalidates old release actions and never exposes raw network URLs', async () => {
@@ -136,4 +188,24 @@ test('installer timeout aborts a stalled body and discards the partial file', { 
   assert.deepEqual(u.state.diagnostic, { phase: 'download', code: 'TIMEOUT' });
   assert.equal(bodyCancelled, true);
   assert.deepEqual(await fs.readdir(dir), []);
+});
+
+test('public release fallback still verifies installer content before reporting it ready', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'halo-public-release-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from('mock installer bytes only');
+  const checksum = crypto.createHash('sha256').update(bytes).digest('hex');
+  let mismatched = true;
+  const u = updaterFor({ downloadDir: dir, fetch: async (url, { method } = {}) => {
+    if (url === api) return quota();
+    if (url === latestPage) return webResponse(releasePage);
+    if (method === 'HEAD') return webResponse(url);
+    return new Response(url.endsWith('.sha256') ? checksum : mismatched ? 'different bytes' : bytes);
+  } });
+  assert.equal((await u.check()).canInstall, true);
+  await assert.rejects(u.download(), /контрольная сумма не совпала/);
+  assert.deepEqual(await fs.readdir(dir), []);
+  mismatched = false;
+  assert.equal((await u.download()).status, 'ready');
+  assert.deepEqual(await fs.readFile(path.join(dir, 'Halo-Setup-2.0.1.exe')), bytes);
 });
