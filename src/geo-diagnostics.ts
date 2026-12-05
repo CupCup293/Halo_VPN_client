@@ -1,4 +1,4 @@
-import type { GeoDiagnostic } from './api';
+import type { GeoDiagnostic, UpdateDiagnostic } from './api';
 
 const STAGES = {
   revision: 'Получение версии геобаз',
@@ -31,5 +31,24 @@ export function geoDiagnosticReport(detail: GeoDiagnostic, appVersion: string, b
     Number.isInteger(detail.remaining) ? `Остаток запросов GitHub: ${detail.remaining}` : '',
     typeof detail.retryAt === 'number' ? `Следующая попытка после: ${dateTime(detail.retryAt)}` : '',
     bundleVersion && /^[a-f0-9]{40}$/i.test(bundleVersion) ? `Установленный комплект: ${bundleVersion}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+const UPDATE_STAGES = {
+  check: 'Проверка доступной версии',
+  checksum: 'Получение контрольной суммы',
+  download: 'Скачивание установщика',
+  verify: 'Проверка установщика',
+  file: 'Сохранение установщика',
+  launch: 'Запуск установщика',
+};
+
+export function updateDiagnosticReport(detail: UpdateDiagnostic, appVersion: string) {
+  const code = /^(?:net::)?[A-Z][A-Z0-9_]{0,79}$/.test(detail.code) ? detail.code : 'UNKNOWN';
+  return [
+    `Halo VPN ${appVersion} · Обновление приложения`,
+    `Шаг: ${UPDATE_STAGES[detail.phase]}`,
+    `Код: ${code}`,
+    Number.isInteger(detail.httpStatus) ? `HTTP: ${detail.httpStatus}` : '',
   ].filter(Boolean).join('\n');
 }

@@ -200,6 +200,12 @@ export interface ServiceInfo {
 }
 
 /** Обновление Halo с GitHub Releases. */
+export interface UpdateDiagnostic {
+  phase: 'check' | 'checksum' | 'download' | 'verify' | 'file' | 'launch';
+  code: string;
+  httpStatus?: number;
+}
+
 export interface UpdateState {
   status: 'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready' | 'error';
   current: string;
@@ -211,6 +217,7 @@ export interface UpdateState {
   progress?: number;
   error?: string;
   checkedAt?: number;
+  diagnostic?: UpdateDiagnostic;
 }
 
 export interface Traffic {

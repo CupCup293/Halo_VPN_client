@@ -23,6 +23,7 @@ const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
+const { createUpdateFetch } = require('./update-fetch.cjs');
 const { buildBasicConfig } = require('./geo-basic.cjs');
 const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, manifestRetryMessage, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
@@ -264,13 +265,9 @@ function withAvailableGeo(cfg) {
   return cfg;
 }
 
-/** fetch через VPN при подключении, иначе с системными настройками прокси. */
-async function networkFetch() {
-  const ses = session.fromPartition('halo-update');
-  if (connected) await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
-  else await ses.setProxy({ mode: 'system' });
-  return (url, options) => ses.fetch(url, options);
-}
+/** Обновление приложения использует текущий маршрут, не переключаясь на прямой. */
+const networkFetch = createUpdateFetch((partition) => session.fromPartition(partition),
+  () => connected ? store.data.settings.mixedPort : null);
 
 function geoNetworkFetch() {
   return geoFetch((partition) => session.fromPartition(partition),

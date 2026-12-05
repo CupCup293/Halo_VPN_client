@@ -13,6 +13,65 @@ const CHECK_TIMEOUT = 15000;
 const DOWNLOAD_TIMEOUT = 15 * 60 * 1000;
 const MAX_INSTALLER = 500 * 1024 * 1024;
 
+class UpdateIssue extends Error {
+  constructor(code, message, httpStatus) {
+    super(message);
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+function cancelBody(response) {
+  response.body?.cancel().catch(() => {});
+}
+
+function httpIssue(response) {
+  const status = response.status;
+  const remaining = response.headers?.get('x-ratelimit-remaining');
+  const retryAfter = response.headers?.get('retry-after');
+  cancelBody(response);
+  if (status === 429 || (status === 403 && (remaining === '0' || retryAfter))) {
+    return new UpdateIssue('HTTP_RATE_LIMIT', `GitHub ограничил частоту запросов (HTTP ${status}). Попробуйте позже.`, status);
+  }
+  if (status === 403 || status === 451) {
+    return new UpdateIssue(`HTTP_${status}`, `Доступ к запросу отклонён (HTTP ${status}).`, status);
+  }
+  if (status === 404) {
+    return new UpdateIssue('HTTP_404', 'GitHub не нашёл релиз или файл (HTTP 404).', status);
+  }
+  if (status === 407) {
+    return new UpdateIssue('HTTP_407', 'Прокси требует аутентификации (HTTP 407).', status);
+  }
+  return new UpdateIssue(`HTTP_${status}`, `Сервер ответил HTTP ${status}.`, status);
+}
+
+function reportIssue(error, phase) {
+  if (error instanceof UpdateIssue) {
+    const { code, message, httpStatus } = error;
+    return { message, diagnostic: { phase, code, ...(httpStatus ? { httpStatus } : {}) } };
+  }
+  if (error?.name === 'TimeoutError') {
+    return { message: 'Время ожидания истекло.', diagnostic: { phase, code: 'TIMEOUT' } };
+  }
+  if (error?.name === 'AbortError') {
+    return { message: 'Запрос прерван.', diagnostic: { phase, code: 'ABORTED' } };
+  }
+  // Electron often includes the URL in exception messages, and fs includes local filenames.
+  // Surface only a conventional error code, never the raw exception text.
+  const safeCode = (value) => typeof value === 'string' && /^(?:E[A-Z0-9_]{2,39}|UND_ERR_[A-Z0-9_]+)$/.test(value) ? value : null;
+  const code = safeCode(error?.cause?.code) || safeCode(error?.code)
+    || /net::(ERR_[A-Z0-9_]{1,35})\b/.exec(String(error?.message || ''))?.[1]
+    || (error instanceof SyntaxError ? 'INVALID_RESPONSE' : 'UNEXPECTED');
+  const problem = {
+    EACCES: 'Нет доступа к файлу.',
+    EPERM: 'Windows запретила операцию.',
+    EBUSY: 'Файл занят другой программой.',
+    ENOSPC: 'Недостаточно места на диске.',
+    INVALID_RESPONSE: 'Ответ сервера не удалось разобрать.',
+  }[code] || (phase === 'launch' ? 'Не удалось создать процесс установщика (spawn).' : 'Операция не выполнена.');
+  return { message: `${problem} (${phase === 'launch' ? 'spawn: ' : ''}${code})`, diagnostic: { phase, code } };
+}
+
 /** «v1.6.0» → [1, 6, 0]; суффиксы вроде -beta отбрасываются. null — не версия. */
 function parseVersion(text) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(text || '').trim());
@@ -47,7 +106,9 @@ function parseSha256(text) {
  */
 function releaseInfo(release, { offline = false } = {}) {
   if (!release || release.draft || release.prerelease) return null;
-  const version = parseVersion(release.tag_name)?.join('.');
+  const tag = String(release.tag_name || '').trim();
+  if (!/^v?\d+\.\d+\.\d+$/.test(tag)) return null;
+  const version = parseVersion(tag)?.join('.');
   if (!version) return null;
   const assets = Array.isArray(release.assets) ? release.assets : [];
   const file = `Halo-Setup-${version}${offline ? '-Offline' : ''}.exe`;
@@ -64,7 +125,7 @@ function releaseInfo(release, { offline = false } = {}) {
 }
 
 /**
- * Состояние для интерфейса: { status, current, latest?, notes?, page?, progress?, error?, checkedAt? }
+ * Состояние для интерфейса: { status, current, latest?, notes?, page?, progress?, error?, checkedAt?, diagnostic? }
  * status: idle | checking | latest | available | downloading | ready | error
  */
 class Updater extends EventEmitter {
@@ -104,32 +165,32 @@ class Updater extends EventEmitter {
   }
 
   async doCheck() {
-    if (!this.repo) throw new Error('Не указан репозиторий для обновлений');
-    this.set({ status: 'checking', error: undefined });
+    this.release = null;
+    this.set({ status: 'checking', error: undefined, diagnostic: undefined, latest: undefined,
+      notes: undefined, page: undefined, publishedAt: undefined, canInstall: false, progress: undefined });
+    const signal = AbortSignal.timeout(CHECK_TIMEOUT);
     try {
+      if (!this.repo) throw new UpdateIssue('MISSING_REPOSITORY', 'Не указан репозиторий для обновлений.');
       const doFetch = await this.getFetch();
       const res = await doFetch(`https://api.github.com/repos/${this.repo}/releases/latest`, {
         headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Halo-VPN-Updater' },
-        signal: AbortSignal.timeout(CHECK_TIMEOUT),
+        signal,
         cache: 'no-store',
       });
-      if (res.status === 404) {
-        this.release = null;
-        this.set({ status: 'latest', latest: this.state.current, checkedAt: Date.now() });
-        return this.state;
-      }
-      if (!res.ok) throw new Error(res.status === 403 ? 'GitHub временно ограничил запросы, попробуйте позже' : `GitHub ответил ${res.status}`);
+      if (!res.ok) throw httpIssue(res);
       const info = releaseInfo(await res.json(), { offline: this.offline });
-      const newer = info && compareVersions(info.version, this.state.current) > 0;
-      this.release = newer ? info : null;
-      this.set(newer
+      if (!info) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул сведения о стабильном релизе.');
+      const comparison = compareVersions(info.version, this.state.current);
+      if (comparison === null) throw new UpdateIssue('INVALID_VERSION', 'Не удалось определить установленную версию.');
+      this.release = comparison > 0 ? info : null;
+      this.set(comparison > 0
         ? { status: 'available', latest: info.version, notes: info.notes, page: info.page, publishedAt: info.publishedAt, checkedAt: Date.now(),
             canInstall: Boolean(this.canInstall && info.installer?.url && info.checksumUrl) }
-        : { status: 'latest', latest: info?.version || this.state.current, notes: undefined, checkedAt: Date.now() });
+        : { status: 'latest', latest: info.version, checkedAt: Date.now() });
       return this.state;
     } catch (error) {
-      const message = error.name === 'TimeoutError' ? 'GitHub не ответил вовремя' : error.message;
-      this.set({ status: 'error', error: `Не удалось проверить обновления: ${message}`, checkedAt: Date.now() });
+      const details = reportIssue(signal.aborted ? signal.reason : error, 'check');
+      this.set({ status: 'error', error: `Не удалось проверить обновления: ${details.message}`, diagnostic: details.diagnostic, checkedAt: Date.now() });
       throw new Error(this.state.error);
     }
   }
@@ -149,13 +210,17 @@ class Updater extends EventEmitter {
   async doDownload(release) {
     const target = path.join(this.downloadDir, release.installer.name);
     const partial = `${target}.part`;
-    this.set({ status: 'downloading', progress: 0, error: undefined });
+    this.set({ status: 'downloading', progress: 0, error: undefined, diagnostic: undefined });
+    let phase = 'checksum';
+    let signal = AbortSignal.timeout(CHECK_TIMEOUT);
     try {
       const doFetch = await this.getFetch();
-      const sumRes = await doFetch(release.checksumUrl, { signal: AbortSignal.timeout(CHECK_TIMEOUT), cache: 'no-store' });
-      if (!sumRes.ok) throw new Error(`контрольная сумма недоступна (${sumRes.status})`);
+      const sumRes = await doFetch(release.checksumUrl, { signal, cache: 'no-store' });
+      if (!sumRes.ok) throw httpIssue(sumRes);
       const expected = parseSha256(await sumRes.text());
-      if (!expected) throw new Error('файл контрольной суммы повреждён');
+      if (!expected) throw new UpdateIssue('INVALID_CHECKSUM', 'файл контрольной суммы повреждён');
+      phase = 'file';
+      signal = undefined;
 
       fs.mkdirSync(this.downloadDir, { recursive: true });
       if (await matchesInstaller(target, expected)) {
@@ -164,17 +229,23 @@ class Updater extends EventEmitter {
         this.set({ status: 'ready', progress: 1 });
         return this.state;
       }
-      const res = await doFetch(release.installer.url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT), cache: 'no-store' });
-      if (!res.ok || !res.body) throw new Error(`сервер ответил ${res.status}`);
+      phase = 'download';
+      signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT);
+      const res = await doFetch(release.installer.url, { signal, cache: 'no-store' });
+      if (!res.ok) throw httpIssue(res);
+      if (!res.body) throw new UpdateIssue('EMPTY_DOWNLOAD', 'сервер не прислал файл установщика');
       const total = Number(res.headers.get('content-length')) || release.installer.size || 0;
-      if (total > MAX_INSTALLER) throw new Error('установщик слишком большой');
+      if (total > MAX_INSTALLER) {
+        cancelBody(res);
+        throw new UpdateIssue('INSTALLER_TOO_LARGE', 'установщик слишком большой');
+      }
       const hash = crypto.createHash('sha256');
       let received = 0;
       let lastEmit = 0;
       const verifyChunk = new Transform({
         transform: (chunk, _encoding, done) => {
           received += chunk.length;
-          if (received > MAX_INSTALLER) return done(new Error('установщик слишком большой'));
+          if (received > MAX_INSTALLER) return done(new UpdateIssue('INSTALLER_TOO_LARGE', 'установщик слишком большой'));
           hash.update(chunk);
           if (total && Date.now() - lastEmit > 250) {
             lastEmit = Date.now();
@@ -183,8 +254,12 @@ class Updater extends EventEmitter {
           done(null, chunk);
         },
       });
-      await pipeline(Readable.fromWeb(res.body), verifyChunk, fs.createWriteStream(partial));
-      if (hash.digest('hex') !== expected) throw new Error('контрольная сумма не совпала, файл повреждён');
+      // Enforce the same deadline while reading the body, even if the fetch adapter only aborts headers.
+      await pipeline(Readable.fromWeb(res.body), verifyChunk, fs.createWriteStream(partial), { signal });
+      signal = undefined;
+      phase = 'verify';
+      if (hash.digest('hex') !== expected) throw new UpdateIssue('CHECKSUM_MISMATCH', 'контрольная сумма не совпала, файл повреждён');
+      phase = 'file';
       fs.renameSync(partial, target);
       this.file = target;
       this.expectedSha256 = expected;
@@ -192,8 +267,10 @@ class Updater extends EventEmitter {
       return this.state;
     } catch (error) {
       try { fs.rmSync(partial, { force: true }); } catch { /* сохраняем причину ошибки записи */ }
-      const message = error.name === 'TimeoutError' ? 'загрузка заняла слишком много времени' : error.message;
-      this.set({ status: 'error', progress: undefined, error: `Не удалось скачать обновление: ${message}` });
+      if (phase === 'download' && /^(?:open|write|fsync|fstat)$/.test(error?.syscall || '')) phase = 'file';
+      const stage = { checksum: 'контрольная сумма', file: 'локальный файл', download: 'установщик', verify: 'сверка SHA-256' }[phase];
+      const details = reportIssue(signal?.aborted ? signal.reason : error, phase);
+      this.set({ status: 'error', progress: undefined, error: `Не удалось скачать обновление (${stage}): ${details.message}`, diagnostic: details.diagnostic });
       throw new Error(this.state.error);
     }
   }
@@ -206,12 +283,19 @@ class Updater extends EventEmitter {
       this.file = null;
       this.expectedSha256 = null;
       const error = 'Установщик изменился или недоступен. Скачайте обновление заново.';
-      this.set({ status: 'error', error, progress: undefined });
+      this.set({ status: 'error', error, progress: undefined, diagnostic: { phase: 'launch', code: 'INSTALLER_CHANGED' } });
       throw new Error(error);
     }
-    const child = spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
-    await once(child, 'spawn');
-    child.unref();
+    try {
+      const child = spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
+      await once(child, 'spawn');
+      child.unref();
+      if (this.state.diagnostic) this.set({ error: undefined, diagnostic: undefined });
+    } catch (error) {
+      const details = reportIssue(error, 'launch');
+      this.set({ error: `Не удалось запустить обновление: ${details.message}`, diagnostic: details.diagnostic });
+      throw new Error(this.state.error);
+    }
   }
 
   /** Удаляет старые установщики, кроме того, что готов к установке. */
