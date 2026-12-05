@@ -815,14 +815,29 @@ async function selectProfile(id) {
   if (connected && id === MERGED) scanSubscriptions().catch(() => {});
 }
 
+const profileUpdates = new Map();
+
 async function updateProfile(id) {
-  const p = store.data.profiles.find((x) => x.id === id);
-  if (!p) return;
-  const data = await subFetch(p.url);
-  Object.assign(p, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
-  store.save();
-  if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
-  broadcast();
+  const profile = store.data.profiles.find((x) => x.id === id);
+  if (!profile) return;
+  const { url } = profile;
+  const pending = profileUpdates.get(id);
+  if (pending?.url === url) return pending.promise;
+  const run = { url };
+  run.promise = (async () => {
+    const data = await subFetch(url);
+    // A routing transaction can replace the stored objects while the request is in flight.
+    const current = store.data.profiles.find((x) => x.id === id && x.url === url);
+    if (!current || profileUpdates.get(id) !== run) return;
+    Object.assign(current, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
+    store.save();
+    if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
+    broadcast();
+  })().finally(() => {
+    if (profileUpdates.get(id) === run) profileUpdates.delete(id);
+  });
+  profileUpdates.set(id, run);
+  return run.promise;
 }
 
 async function autoUpdateProfiles() {
