@@ -4,51 +4,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createWindowsProxy } = require('./windows-proxy.cjs');
+const { windowsProxyBypass, linuxProxySettings } = require('./system-proxy-settings.cjs');
 
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
-const BYPASS = 'localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>';
 
 function run(cmd, args, timeout) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { windowsHide: true, timeout }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
   });
-}
-
-/**
- * Linux: прокси GNOME (gsettings) и KDE (kwriteconfig5/6). Окружения без них прокси не поддерживают —
- * тогда приложения можно направить на 127.0.0.1:<порт> вручную или включить TUN.
- */
-async function setLinuxProxy(enabled, port) {
-  const tries = [];
-  const gs = (...args) => run('gsettings', ['set', ...args], 5000);
-  if (enabled) {
-    tries.push((async () => {
-      for (const kind of ['http', 'https', 'socks']) {
-        await gs(`org.gnome.system.proxy.${kind}`, 'host', '127.0.0.1');
-        await gs(`org.gnome.system.proxy.${kind}`, 'port', String(port));
-      }
-      await gs('org.gnome.system.proxy', 'ignore-hosts', "['localhost', '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::1']");
-      await gs('org.gnome.system.proxy', 'mode', 'manual');
-    })());
-  } else {
-    tries.push(gs('org.gnome.system.proxy', 'mode', 'none'));
-  }
-  if (/kde/i.test(process.env.XDG_CURRENT_DESKTOP || '')) {
-    const kwrite = (bin) => (key, value) => run(bin, ['--file', 'kioslaverc', '--group', 'Proxy Settings', '--key', key, value], 5000);
-    for (const bin of ['kwriteconfig6', 'kwriteconfig5']) {
-      const w = kwrite(bin);
-      tries.push(enabled
-        ? (async () => {
-            await w('httpProxy', `http://127.0.0.1 ${port}`);
-            await w('httpsProxy', `http://127.0.0.1 ${port}`);
-            await w('socksProxy', `socks://127.0.0.1 ${port}`);
-            await w('ProxyType', '1');
-          })()
-        : w('ProxyType', '0'));
-    }
-  }
-  const results = await Promise.allSettled(tries);
-  if (results.every((r) => r.status === 'rejected')) throw new Error('В этом окружении рабочего стола системный прокси не поддерживается');
 }
 
 /** Автозапуск в Linux: ярлык в ~/.config/autostart (app.setLoginItemSettings в Linux не работает). */
@@ -64,10 +27,10 @@ function setLinuxAutostart(on, command) {
   fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=Halo VPN\nExec=${exec}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n`, 'utf8');
 }
 
-const setWindowsProxy = createWindowsProxy(run, INET_KEY, BYPASS);
+const setWindowsProxy = createWindowsProxy(run, INET_KEY, windowsProxyBypass);
 
 async function setSystemProxy(enabled, port) {
-  if (process.platform === 'linux') return setLinuxProxy(enabled, port);
+  if (process.platform === 'linux') return linuxProxySettings(run, enabled, port);
   if (process.platform === 'win32') return setWindowsProxy(enabled, port);
 }
 

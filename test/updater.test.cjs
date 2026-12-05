@@ -103,6 +103,16 @@ test('проверка, загрузка со сверкой SHA-256 и отка
   assert.equal(blocked.state.status, 'error');
 
   await assert.rejects(updater.launchInstaller(), /spawn/);
+
+  // The file changed after both instances verified it, including the cached-download path.
+  fs.writeFileSync(updater.file, 'changed installer bytes');
+  for (const instance of [updater, simultaneous]) {
+    await assert.rejects(instance.launchInstaller(), /Установщик изменился/);
+    assert.equal(instance.state.status, 'error');
+  }
+  await updater.download();
+  assert.equal(updater.state.status, 'ready');
+  assert.deepEqual(fs.readFileSync(updater.file), payload);
 });
 
 test('та же версия — обновлений нет; без установщика — только страница релиза', async () => {
@@ -126,7 +136,10 @@ test('проверка ссылок и доменов', () => {
   assert.equal(validate.externalUrl('file:///C:/evil.exe'), null);
   assert.equal(validate.externalUrl('ms-msdt:/id'), null);
   assert.equal(validate.siteDomain('*.Example.org'), 'example.org');
-  assert.equal(validate.siteDomain('президент.рф'), 'президент.рф');
+  assert.equal(validate.siteDomain('президент.рф'), 'xn--d1abbgf6aiiy.xn--p1ai');
+  assert.equal(validate.siteDomain('ПРЕЗИДЕНТ.РФ.'), 'xn--d1abbgf6aiiy.xn--p1ai');
+  assert.equal(validate.siteDomain('example.org/path'), null);
+  assert.equal(validate.siteDomain('example.org:443'), null);
   assert.equal(validate.siteDomain('a.com,REJECT'), null);
   assert.equal(validate.siteDomain('localhost'), null);
   assert.deepEqual(
@@ -163,4 +176,21 @@ test('повреждённый файл настроек сохраняется 
   assert.deepEqual(partial.activeProfile.proxies, [{ name: 'server' }]);
   assert.deepEqual(partial.data.appRules, [{ process: 'app.exe', action: 'vpn' }]);
   assert.equal(partial.data.settings.mode, 'global');
+});
+
+test('загруженные правила нормализуют кириллицу и удаляют дубли DNS-имён', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-store-idn-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'halo-state.json'), JSON.stringify({ userSites: [
+    { domain: 'пример.рф', action: 'vpn' },
+    { domain: 'xn--e1afmkfd.xn--p1ai', action: 'direct' },
+    { domain: 'bad.example/path', action: 'vpn' },
+    { domain: 'блок.рф', action: 'block' },
+  ] }));
+  const store = new Store(dir);
+  assert.deepEqual(store.data.userSites, [
+    { domain: 'xn--e1afmkfd.xn--p1ai', action: 'direct' },
+    { domain: validate.siteDomain('блок.рф'), action: 'block' },
+  ]);
+  assert.equal(store.recovered, null);
 });

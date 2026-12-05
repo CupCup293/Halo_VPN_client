@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
-const { startConnection, waitForLocalListeners } = require('./connection-start.cjs');
+const { startConnection, waitForLocalListeners, shutdownConnection } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
@@ -664,10 +664,21 @@ function retryAfterCoreExit(generation) {
   }), delay).unref();
 }
 
+async function restoreOwnedSystemProxy() {
+  if (!proxySetByUs) return;
+  try {
+    await setSystemProxy(false);
+    proxySetByUs = false;
+  } catch (error) {
+    throw new Error(`Не удалось восстановить системный прокси: ${error.message}`, { cause: error });
+  }
+}
+
 async function connectNow() {
   if (quitting) throw new Error('Halo завершает работу');
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
+  await restoreOwnedSystemProxy();
   const s = store.data.settings;
   validateExitRules(store.data, s);
   if (s.tun && !(await canTun())) throw needAdminError();
@@ -700,12 +711,7 @@ async function connectNow() {
   }, () => applySelectedNode().catch(() => {}), () => {
     connected = true;
     connectedAt = Date.now();
-  }, async () => {
-    if (proxySetByUs) {
-      await setSystemProxy(false).then(() => { proxySetByUs = false; }).catch(() => {});
-    }
-    await core.stop().catch(() => {});
-  });
+  }, () => shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); }));
   broadcast();
   refreshCountryExits();
   if (store.activeProfile?.id === MERGED) scanSubscriptions().catch(() => {});
@@ -728,13 +734,7 @@ function resetSession() {
 
 async function disconnectNow() {
   connected = false;
-  if (proxySetByUs) {
-    await setSystemProxy(false).catch(() => {});
-    proxySetByUs = false;
-  }
-  await core.stop();
-  resetSession();
-  broadcast();
+  await shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); });
 }
 
 async function toggle() {
@@ -960,10 +960,11 @@ async function refreshConflicts() {
 
 /** Пока Halo подключён с системным прокси, прокси должен указывать на Halo. */
 async function guardProxy() {
-  if (!connected) return;
+  if (!connected && !proxySetByUs) return;
   return serial(async () => {
     const s = store.data.settings;
-    if (!connected || !s.systemProxy) return;
+    if (!connected) return restoreOwnedSystemProxy();
+    if (!s.systemProxy) return;
     if (await foreignProxy(s.mixedPort)) {
       await setSystemProxy(true, s.mixedPort);
       proxySetByUs = true;
@@ -1894,14 +1895,12 @@ app.whenReady().then(async () => {
   core.on('exit', ({ reason }) => {
     if (connected) {
       const generation = autoConnectGeneration;
-      const clearProxy = proxySetByUs;
       if (Date.now() - connectedAt >= 60000) crashRecoveryAttempt = 0;
-      proxySetByUs = false;
       resetSession();
       send('error', { message: reason ? `Ядро остановилось: ${reason}` : 'Ядро остановилось' });
       broadcast();
       serial(async () => {
-        if (clearProxy) await setSystemProxy(false).catch(() => {});
+        await restoreOwnedSystemProxy().catch((error) => send('error', { message: error.message }));
         retryAfterCoreExit(generation);
       });
     }

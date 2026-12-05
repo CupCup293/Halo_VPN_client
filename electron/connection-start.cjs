@@ -42,9 +42,22 @@ async function startConnection(core, configureProxy, selectNode, ready, cleanup)
     if (!core.running) throw new Error('Ядро остановилось при подключении');
     ready();
   } catch (error) {
-    await cleanup();
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], `${error.message}. ${cleanupError.message}`);
+    }
     throw error;
   }
 }
 
-module.exports = { startConnection, waitForLocalListeners };
+async function shutdownConnection(restoreProxy, stopCore, reset) {
+  const errors = [];
+  try { await restoreProxy(); } catch (error) { errors.push(error); }
+  try { await stopCore(); } catch (error) { errors.push(error); }
+  reset();
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, errors.map(({ message }) => message).join('. '));
+}
+
+module.exports = { startConnection, waitForLocalListeners, shutdownConnection };

@@ -1,3 +1,5 @@
+const { domainToASCII } = require('node:url');
+
 // Проверка данных, которые приходят извне: из интерфейса, ссылок halo:// и заголовков подписок.
 
 /** Адрес подписки: только http(s) с хостом. Возвращает нормализованную строку или null. */
@@ -28,8 +30,10 @@ function externalUrl(input) {
 
 /** Домен для правила mihomo DOMAIN-SUFFIX: буквы, цифры, дефисы и точки, без запятых и пробелов. */
 function siteDomain(input) {
-  const domain = String(input || '').trim().toLowerCase().replace(/^\*?\./, '');
-  const label = /^[a-z\d\u00a1-\uffff](?:[a-z\d\u00a1-\uffff-]{0,61}[a-z\d\u00a1-\uffff])?$/u;
+  const raw = String(input || '').trim().replace(/^\*?\./, '');
+  if (/[%:/@?#\\,\s]/.test(raw)) return null;
+  const domain = domainToASCII(raw).toLowerCase().replace(/\.$/, '');
+  const label = /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/;
   const labels = domain.split('.');
   if (domain.length > 253 || labels.length < 2 || !labels.every((part) => label.test(part))) return null;
   return domain;
@@ -39,13 +43,14 @@ function siteDomain(input) {
  * Список личных сайтов: только корректные домены и действия, без дублей (последняя запись побеждает).
  * Некорректные записи отбрасываются, иначе они попали бы в правила mihomo и сломали конфиг.
  */
-function userSites(list) {
+function userSites(list, { allowBlock = false } = {}) {
   if (!Array.isArray(list)) throw new Error('Некорректный список сайтов');
+  const actions = new Set(allowBlock ? ['vpn', 'direct', 'block'] : ['vpn', 'direct']);
   const seen = new Set();
   const out = [];
   for (const item of [...list].reverse()) {
     const domain = siteDomain(item?.domain);
-    if (!domain || !['vpn', 'direct'].includes(item.action) || seen.has(domain)) continue;
+    if (!domain || !actions.has(item.action) || seen.has(domain)) continue;
     seen.add(domain);
     out.unshift({ domain, action: item.action });
   }
