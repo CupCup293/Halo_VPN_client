@@ -195,9 +195,9 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
       bindings.set(name, uplinks[kind]);
     }
   }
-  // Compile named adapters from the same effective rules used below, including
-  // profile/group overrides. Raw app rules can refer to a different adapter.
-  for (const rule of routingRules) {
+  // Effective routes need their named adapters, and the raw primary route
+  // must remain probeable while an application is using its reserve route.
+  for (const rule of [...appRules, ...routingRules]) {
     if (!Object.hasOwn(UPLINKS, rule.action) || !rule.adapterId) continue;
     const adapter = adapterFor(rule, uplinks, adapters);
     if (adapter?.interfaceName) bindings.set(adapterOutbound(rule), adapter);

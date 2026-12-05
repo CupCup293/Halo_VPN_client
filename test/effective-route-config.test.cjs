@@ -37,3 +37,15 @@ test('an explicitly blocked application cannot reach LAN or external IP diagnost
     assert.ok(rules.indexOf(blockRule) < rules.indexOf(direct), direct);
   }
 });
+
+test('a named primary adapter remains probeable while the app uses its reserve route', () => {
+  const cfg = buildConfig({
+    controller,
+    appRules: [{ process: 'browser.exe', action: 'ethernet', adapterId: 'dock', fallback: 'vpn' }],
+    routingRules: [{ process: 'browser.exe', action: 'vpn' }],
+    adapters: [ethernet],
+    probePorts: { 'ethernet:dock': 45001 },
+  });
+  assert.ok(cfg.rules.includes('PROCESS-NAME,browser.exe,VPN'));
+  assert.equal(cfg.listeners.find((l) => l.port === 45001)?.proxy, 'HALO-ADAPTER-dock');
+});
