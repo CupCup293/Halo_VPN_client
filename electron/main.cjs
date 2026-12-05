@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
+const { startConnection } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
@@ -648,23 +649,23 @@ async function connectNow() {
   await refreshAppNetwork();
   await refreshConflicts().catch(() => {});
   await applyConfig();
-  await core.start();
-  try {
-    if (s.systemProxy) {
-      proxySetByUs = true;
+  await startConnection(core, async () => {
+    if (!s.systemProxy) return;
+    proxySetByUs = true;
+    try {
       await setSystemProxy(true, s.mixedPort);
+    } catch (error) {
+      throw new Error(`Не удалось включить системный прокси: ${error.message}`);
     }
-  } catch (error) {
-    // Ядро уже запущено, а прокси не включился: не оставляем полуподключённое состояние.
-    await setSystemProxy(false).catch(() => {});
-    proxySetByUs = false;
+  }, () => applySelectedNode().catch(() => {}), () => {
+    connected = true;
+    connectedAt = Date.now();
+  }, async () => {
+    if (proxySetByUs) {
+      await setSystemProxy(false).then(() => { proxySetByUs = false; }).catch(() => {});
+    }
     await core.stop().catch(() => {});
-    throw new Error(`Не удалось включить системный прокси: ${error.message}`);
-  }
-  // Сервер, выбранный до подключения.
-  await applySelectedNode().catch(() => {});
-  connected = true;
-  connectedAt = Date.now();
+  });
   broadcast();
   refreshCountryExits();
   if (store.activeProfile?.id === MERGED) scanSubscriptions().catch(() => {});
