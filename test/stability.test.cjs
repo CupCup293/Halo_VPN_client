@@ -12,6 +12,7 @@ const { updateGeo, filterNameserverPolicy, GEO_MIRRORS, installBundledGeo, selec
 const geodata = require('../electron/geodata.cjs');
 const { buildConfig, toYaml } = require('../electron/config.cjs');
 const { Core } = require('../electron/core.cjs');
+const { waitForLocalListeners } = require('../electron/connection-start.cjs');
 const { freePort } = require('../electron/network-diagnostics.cjs');
 const { mainSelection } = require('../electron/exit-routing.cjs');
 
@@ -230,6 +231,7 @@ test('локальный прокси Kill Switch идёт через узел �
       });
     }
     await core.start();
+    await waitForLocalListeners(core, [port]);
     assert.deepEqual(await request(), { status: 200, body: 'via-halo\n' });
     const live = await request('/stream', true);
     assert.equal(live.status, 200);
@@ -237,6 +239,7 @@ test('локальный прокси Kill Switch идёт через узел �
     await live.close;
     await assert.rejects(request(), { code: 'ECONNREFUSED' });
     await core.start();
+    await waitForLocalListeners(core, [port]);
     const liveBeforeCrash = await request('/stream', true);
     assert.equal(liveBeforeCrash.status, 200);
     const exited = once(core, 'exit');

@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
-const { startConnection } = require('./connection-start.cjs');
+const { startConnection, waitForLocalListeners } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
@@ -656,7 +656,11 @@ async function connectNow() {
   await refreshConflicts().catch(() => {});
   await applyConfig();
   await startConnection(core, async () => {
+    const protectedPort = appliedConfig?.listeners?.find(({ name }) => name === 'halo-kill-switch')?.port;
+    const ports = [...(s.systemProxy ? [s.mixedPort] : []), ...(protectedPort ? [protectedPort] : [])];
+    await waitForLocalListeners(core, ports);
     if (!s.systemProxy) return;
+    if (!core.running) throw new Error('Ядро остановилось при подключении');
     proxySetByUs = true;
     try {
       await setSystemProxy(true, s.mixedPort);
