@@ -123,7 +123,8 @@ class Updater extends EventEmitter {
       const newer = info && compareVersions(info.version, this.state.current) > 0;
       this.release = newer ? info : null;
       this.set(newer
-        ? { status: 'available', latest: info.version, notes: info.notes, page: info.page, publishedAt: info.publishedAt, checkedAt: Date.now() }
+        ? { status: 'available', latest: info.version, notes: info.notes, page: info.page, publishedAt: info.publishedAt, checkedAt: Date.now(),
+            canInstall: Boolean(this.canInstall && info.installer?.url && info.checksumUrl) }
         : { status: 'latest', latest: info?.version || this.state.current, notes: undefined, checkedAt: Date.now() });
       return this.state;
     } catch (error) {
@@ -140,7 +141,7 @@ class Updater extends EventEmitter {
     const release = this.release;
     if (!release) return Promise.reject(new Error('Нет доступного обновления'));
     if (!this.canInstall) return Promise.reject(new Error('Автоустановка доступна только в установленной версии для Windows'));
-    if (!release.installer || !release.checksumUrl) return Promise.reject(new Error('В релизе нет установщика или контрольной суммы'));
+    if (!release.installer?.url || !release.checksumUrl) return Promise.reject(new Error('В релизе нет установщика или контрольной суммы'));
     this.downloading = this.doDownload(release).finally(() => { this.downloading = null; });
     return this.downloading;
   }

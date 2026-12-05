@@ -341,7 +341,16 @@ function fromSingBox(obj) {
     } else if (o.type === 'tuic') {
       out.push({ ...base, type: 'tuic', uuid: o.uuid, password: o.password, sni: o.tls?.server_name });
     } else if (o.type === 'vmess') {
-      out.push(singBoxTransport({ ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' }, o.transport));
+      const p = { ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' };
+      if (o.tls?.enabled === true) {
+        p.tls = true;
+        if (typeof o.tls.server_name === 'string' && o.tls.server_name) p.servername = o.tls.server_name;
+        if (Array.isArray(o.tls.alpn) && o.tls.alpn.length && o.tls.alpn.every((item) => typeof item === 'string' && item.length)) p.alpn = o.tls.alpn;
+        if (o.tls.utls?.enabled === true && typeof o.tls.utls.fingerprint === 'string' && o.tls.utls.fingerprint) {
+          p['client-fingerprint'] = o.tls.utls.fingerprint;
+        }
+      }
+      out.push(singBoxTransport(p, o.transport));
     }
   }
   return out;
