@@ -235,6 +235,10 @@ class Core extends EventEmitter {
         headers: { Authorization: `Bearer ${this.controller.secret}` },
         signal: ctrl.signal,
       });
+      if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`Поток трафика недоступен (HTTP ${res.status})`);
+      }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -248,9 +252,13 @@ class Core extends EventEmitter {
           buf = buf.slice(nl + 1);
           if (line) {
             try {
-              this.emit('traffic', JSON.parse(line));
+              const sample = JSON.parse(line);
+              if (Number.isFinite(sample?.up) && sample.up >= 0 &&
+                  Number.isFinite(sample?.down) && sample.down >= 0) {
+                this.emit('traffic', { up: sample.up, down: sample.down });
+              }
             } catch {
-              /* неполная строка */
+              /* строка не содержит замер */
             }
           }
         }

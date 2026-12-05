@@ -474,13 +474,20 @@ function networkEvents(events) {
 }
 
 function readConnections() {
-  if (!connectionRead) connectionRead = sampleConnections().finally(() => { connectionRead = null; });
-  return connectionRead;
+  if (!connected || !core.running) return Promise.resolve({ connections: [] });
+  if (connectionRead) return connectionRead.promise;
+  const request = { promise: null };
+  connectionRead = request;
+  request.promise = sampleConnections(request).finally(() => {
+    if (connectionRead === request) connectionRead = null;
+  });
+  return request.promise;
 }
 
-async function sampleConnections() {
-  if (!core.running) return { connections: [] };
+async function sampleConnections(request) {
   const result = await core.api('GET', '/connections');
+  // An old poll must not write observations or traffic after the VPN reconnects.
+  if (!connected || !core.running || connectionRead !== request) return { connections: [] };
   const seen = new Map();
   for (const connection of result?.connections || []) {
     const process = connectionProcess(connection);
@@ -729,6 +736,7 @@ async function connectNow() {
 
 /** Сбрасывает всё, что относится к текущему подключению. */
 function resetSession() {
+  connectionRead = null;
   activeObservations.clear();
   trafficBaseline.clear();
   if (trafficDirty) {
@@ -2009,12 +2017,9 @@ app.whenReady().then(async () => {
       checkingWifi = false;
     }
   }, 3000);
-  let observing = false;
   setInterval(async () => {
-    if (!connected || observing) return;
-    observing = true;
+    if (!connected || connectionRead) return;
     try { await readConnections(); } catch { /* ядро может переподключаться */ }
-    finally { observing = false; }
   }, 1000);
   // Статистика трафика: файл состояния целиком (со всеми подписками) пишем не чаще раза в 5 минут;
   // при отключении и выходе она сохраняется сразу.
