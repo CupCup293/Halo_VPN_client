@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
+const { stopLocalChild } = require('./core-stop.cjs');
 
 class Core extends EventEmitter {
   constructor({ binPath, workDir, service = null }) {
@@ -16,6 +17,7 @@ class Core extends EventEmitter {
     this.controller = { port: 9097, secret: crypto.randomBytes(12).toString('hex') };
     this.proc = null;
     this.procClosed = null;
+    this.stoppingProc = null;
     this.remote = null; // { since, timer, failure } — ядро запущено службой
     this.logs = [];
     this.trafficAbort = null;
@@ -74,7 +76,7 @@ class Core extends EventEmitter {
         this.proc = null;
         this.procClosed = null;
         this.stopTraffic();
-        this.emit('exit', { code, reason: out.failure });
+        if (this.stoppingProc !== proc) this.emit('exit', { code, reason: out.failure });
       });
     });
     await this.waitApi(out);
@@ -142,10 +144,12 @@ class Core extends EventEmitter {
     if (this.proc) {
       const proc = this.proc;
       const closed = this.procClosed;
-      this.proc = null;
-      this.procClosed = null;
-      proc.kill();
-      await closed;
+      this.stoppingProc = proc;
+      try {
+        await stopLocalChild(proc, closed);
+      } finally {
+        if (this.stoppingProc === proc) this.stoppingProc = null;
+      }
     }
     if (this.remote) {
       clearTimeout(this.remote.timer);
