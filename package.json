@@ -6,6 +6,7 @@
   "private": true,
   "repository": "github:CupCup293/Halo_VPN_client",
   "scripts": {
+    "test:release-2.0.4": "node --test test/geo-manifest-rate-limit.test.cjs test/updater-network.test.cjs test/settings-input-regressions.test.cjs test/renderer-profile-state.test.cjs test/connection-sampling-regressions.test.cjs test/core-traffic-stream.test.cjs test/profile-selection-alerts.test.cjs test/subscription.test.cjs",
     "test:desktop-release": "node --test test/connection-proxy-lifecycle.test.cjs test/subscription-refresh-lifecycle.test.cjs test/geo-manifest-rate-limit.test.cjs test/updater-network.test.cjs",
     "test:firewall-status": "node --test test/windows-service-firewall-regressions.test.cjs",
     "test:service-fixture": "node --test test/service.test.cjs",
