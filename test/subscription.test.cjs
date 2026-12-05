@@ -53,3 +53,37 @@ test('subscription-userinfo', () => {
     expire: 1700000000000,
   });
 });
+
+test('ss: SIP002 with a slash, IPv6 and supported plugin options', () => {
+  const userinfo = Buffer.from('aes-128-gcm:secret').toString('base64url');
+  const node = 'ss://' + userinfo + '@[2001:db8::20]:443/';
+  const obfs = parseSubscription(node + '?plugin=' + encodeURIComponent('simple-obfs;obfs=tls;obfs-host=edge.example') + '#Node').proxies[0];
+  assert.deepEqual([obfs.server, obfs.port, obfs.name, obfs.plugin], ['2001:db8::20', 443, 'Node', 'obfs']);
+  assert.deepEqual(obfs['plugin-opts'], { mode: 'tls', host: 'edge.example' });
+  const websocket = parseLink(node + '?plugin=' + encodeURIComponent('v2ray-plugin;tls;host=edge.example;path=/foo\\;bar;mux=0'));
+  assert.deepEqual(websocket['plugin-opts'], { mode: 'websocket', tls: true, host: 'edge.example', path: '/foo;bar', mux: false });
+  assert.equal(parseLink(node + '?plugin=unsupported'), null);
+  assert.equal(parseLink(node).port, 443);
+});
+
+test('sing-box: WebSocket and gRPC transport survive import', () => {
+  const { proxies } = parseSubscription(JSON.stringify({ outbounds: [
+    null,
+    { type: 'vless', tag: 'ws', server: 'ws.example', server_port: 443, uuid: 'uuid', transport: {
+      type: 'ws', path: '/edge', headers: { Host: 'edge.example', 'X-Test': ['alpha', 'beta'] },
+      max_early_data: 1024, early_data_header_name: 'Sec-WebSocket-Protocol',
+    } },
+    { type: 'trojan', tag: 'grpc', server: 'grpc.example', server_port: 443, password: 'test', transport: {
+      type: 'grpc', service_name: 'edge-service',
+    } },
+    { type: 'vmess', tag: 'tcp', server: 'tcp.example', server_port: 443, uuid: 'uuid' },
+  ] }));
+  assert.equal(proxies[0].network, 'ws');
+  assert.deepEqual(proxies[0]['ws-opts'], {
+    path: '/edge', headers: { Host: 'edge.example', 'X-Test': 'alpha, beta' },
+    'max-early-data': 1024, 'early-data-header-name': 'Sec-WebSocket-Protocol',
+  });
+  assert.equal(proxies[1].network, 'grpc');
+  assert.deepEqual(proxies[1]['grpc-opts'], { 'grpc-service-name': 'edge-service' });
+  assert.equal(proxies[2].network, undefined);
+});

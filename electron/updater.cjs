@@ -86,6 +86,7 @@ class Updater extends EventEmitter {
     this.state = { status: 'idle', current: currentVersion, canInstall };
     this.release = null;
     this.file = null;
+    this.expectedSha256 = null;
     this.checking = null;
     this.downloading = null;
   }
@@ -156,8 +157,9 @@ class Updater extends EventEmitter {
       if (!expected) throw new Error('файл контрольной суммы повреждён');
 
       fs.mkdirSync(this.downloadDir, { recursive: true });
-      if (fs.existsSync(target) && (await hashFile(target)) === expected) {
+      if (await matchesInstaller(target, expected)) {
         this.file = target;
+        this.expectedSha256 = expected;
         this.set({ status: 'ready', progress: 1 });
         return this.state;
       }
@@ -184,6 +186,7 @@ class Updater extends EventEmitter {
       if (hash.digest('hex') !== expected) throw new Error('контрольная сумма не совпала, файл повреждён');
       fs.renameSync(partial, target);
       this.file = target;
+      this.expectedSha256 = expected;
       this.set({ status: 'ready', progress: 1 });
       return this.state;
     } catch (error) {
@@ -196,8 +199,16 @@ class Updater extends EventEmitter {
 
   /** Запускает установщик NSIS в тихом режиме; после установки он сам запустит Halo (--force-run). */
   async launchInstaller() {
-    if (this.state.status !== 'ready' || !this.file || !fs.existsSync(this.file)) throw new Error('Сначала скачайте обновление');
-    const child = spawn(this.file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
+    if (this.state.status !== 'ready' || !this.file || !this.expectedSha256) throw new Error('Сначала скачайте обновление');
+    const file = this.file;
+    if (!(await matchesInstaller(file, this.expectedSha256))) {
+      this.file = null;
+      this.expectedSha256 = null;
+      const error = 'Установщик изменился или недоступен. Скачайте обновление заново.';
+      this.set({ status: 'error', error, progress: undefined });
+      throw new Error(error);
+    }
+    const child = spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
     await once(child, 'spawn');
     child.unref();
   }
@@ -215,11 +226,21 @@ class Updater extends EventEmitter {
   }
 }
 
-function hashFile(file) {
-  return new Promise((resolve, reject) => {
+async function matchesInstaller(file, expected) {
+  try {
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile() || stat.size > MAX_INSTALLER) return false;
     const hash = crypto.createHash('sha256');
-    fs.createReadStream(file).on('data', (chunk) => hash.update(chunk)).on('error', reject).on('end', () => resolve(hash.digest('hex')));
-  });
+    let bytes = 0;
+    for await (const chunk of fs.createReadStream(file)) {
+      bytes += chunk.length;
+      if (bytes > MAX_INSTALLER) return false;
+      hash.update(chunk);
+    }
+    return hash.digest('hex') === expected;
+  } catch {
+    return false;
+  }
 }
 
 module.exports = { Updater, parseVersion, compareVersions, repoFromPackage, parseSha256, releaseInfo };
