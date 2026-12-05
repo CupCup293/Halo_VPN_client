@@ -55,7 +55,7 @@ class Store {
       this.data.profiles = this.data.profiles
         .filter((profile) => typeof profile?.id === 'string' && Array.isArray(profile.proxies))
         .map((profile) => ({ ...profile, proxies: uniqueNames(profile.proxies.filter((proxy) => typeof proxy?.name === 'string')) }));
-      this.data.userSites = userSites(this.data.userSites);
+      this.data.userSites = userSites(this.data.userSites, { allowBlock: true });
       this.data.routingProfiles = this.data.routingProfiles.filter((profile) => typeof profile?.id === 'string');
       this.data.routingBindings = [];
       const active = this.data.activeProfileId;
