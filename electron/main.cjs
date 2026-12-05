@@ -17,6 +17,7 @@ const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./
 const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
+const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
@@ -1761,39 +1762,25 @@ function registerIpc() {
     app.quit();
   });
   handle('service:info', refreshService);
-  handle('service:install', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const wasConnected = connected;
-    if (wasConnected && core.viaService) await disconnect();
-    try {
-      await service.install();
-    } finally {
-      await refreshService();
-    }
-    if (wasConnected && !connected) await connect();
+  const serviceActions = createServiceActions({
+    queue: serial,
+    assertWindows: () => {
+      if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
+    },
+    cancelReconnect: () => { autoConnectGeneration++; crashRecoveryAttempt = 0; },
+    connected: () => connected,
+    viaService: () => core.viaService,
+    disconnect: disconnectNow,
+    connect: connectNow,
+    readInfo: () => service.info(),
+    install: () => service.install(),
+    uninstall: () => service.uninstall(),
+    refresh: refreshService,
+    setTun: () => setSettingsNow({ tun: true }),
   });
-  handle('service:enable-tun', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const restart = connected;
-    try {
-      const info = await service.info();
-      if (!info.running || info.outdated) {
-        if (restart && core.viaService) await disconnect();
-        await service.install();
-      }
-      if (connected) await disconnect();
-      await setSettings({ tun: true });
-      if (restart) await connect();
-    } finally { await refreshService(); }
-  });
-  handle('service:uninstall', async () => {
-    if (connected && core.viaService) await disconnect();
-    try {
-      await service.uninstall();
-    } finally {
-      await refreshService();
-    }
-  });
+  handle('service:install', serviceActions.install);
+  handle('service:enable-tun', serviceActions.enableTun);
+  handle('service:uninstall', serviceActions.uninstall);
   handle('open:external', (url) => {
     const safe = validate.externalUrl(url);
     if (!safe) throw new Error('Эту ссылку нельзя открыть');
