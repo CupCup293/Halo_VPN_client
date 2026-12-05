@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES, uniqueNames } = require('./config.cjs');
 const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
+const { userSites } = require('./validate.cjs');
 
 const EMPTY = {
   profiles: [], // { id, name, url, format, proxies, usage, updatedAt, supportUrl }
@@ -54,7 +55,7 @@ class Store {
       this.data.profiles = this.data.profiles
         .filter((profile) => typeof profile?.id === 'string' && Array.isArray(profile.proxies))
         .map((profile) => ({ ...profile, proxies: uniqueNames(profile.proxies.filter((proxy) => typeof proxy?.name === 'string')) }));
-      this.data.userSites = this.data.userSites.filter((site) => typeof site?.domain === 'string');
+      this.data.userSites = userSites(this.data.userSites);
       this.data.routingProfiles = this.data.routingProfiles.filter((profile) => typeof profile?.id === 'string');
       this.data.routingBindings = [];
       const active = this.data.activeProfileId;

@@ -1,3 +1,5 @@
+const { domainToASCII } = require('node:url');
+
 // Проверка данных, которые приходят извне: из интерфейса, ссылок halo:// и заголовков подписок.
 
 /** Адрес подписки: только http(s) с хостом. Возвращает нормализованную строку или null. */
@@ -28,8 +30,10 @@ function externalUrl(input) {
 
 /** Домен для правила mihomo DOMAIN-SUFFIX: буквы, цифры, дефисы и точки, без запятых и пробелов. */
 function siteDomain(input) {
-  const domain = String(input || '').trim().toLowerCase().replace(/^\*?\./, '');
-  const label = /^[a-z\d\u00a1-\uffff](?:[a-z\d\u00a1-\uffff-]{0,61}[a-z\d\u00a1-\uffff])?$/u;
+  const raw = String(input || '').trim().replace(/^\*?\./, '');
+  if (/[%:/@?#\\,\s]/.test(raw)) return null;
+  const domain = domainToASCII(raw).toLowerCase().replace(/\.$/, '');
+  const label = /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/;
   const labels = domain.split('.');
   if (domain.length > 253 || labels.length < 2 || !labels.every((part) => label.test(part))) return null;
   return domain;

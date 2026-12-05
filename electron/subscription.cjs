@@ -156,7 +156,9 @@ function parseSS(link) {
   const hashIdx = body.indexOf('#');
   const name = hashIdx >= 0 ? decodeURIComponent(body.slice(hashIdx + 1)) : '';
   let main = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
-  main = main.split('?')[0];
+  const queryAt = main.indexOf('?');
+  const query = new URLSearchParams(queryAt < 0 ? '' : main.slice(queryAt + 1));
+  if (queryAt >= 0) main = main.slice(0, queryAt);
   let userinfo, hostport;
   if (main.includes('@')) {
     const at = main.lastIndexOf('@');
@@ -170,17 +172,60 @@ function parseSS(link) {
     hostport = decoded.slice(at + 1);
   }
   const colon = userinfo.indexOf(':');
-  const portIdx = hostport.lastIndexOf(':');
-  const server = hostport.slice(0, portIdx).replace(/^\[|\]$/g, '');
-  return {
-    name: name || hostport,
+  const endpoint = /^(\[[^\]]+\]|[^:/]+):(\d+)\/?$/.exec(hostport);
+  const port = Number(endpoint?.[2]);
+  if (colon <= 0 || !endpoint || port < 1 || port > 65535) return null;
+  const p = {
+    name: name || hostport.replace(/\/$/, ''),
     type: 'ss',
-    server,
-    port: Number(hostport.slice(portIdx + 1)),
+    server: endpoint[1].replace(/^\[|\]$/g, ''),
+    port,
     cipher: userinfo.slice(0, colon),
     password: userinfo.slice(colon + 1),
     udp: true,
   };
+  // RFC-style SIP002 plugin options need a built-in mihomo translation; never launch an external plugin.
+  if (query.has('plugin') && !ssPlugin(p, query.get('plugin'))) return null;
+  return p;
+}
+
+function ssPlugin(proxy, spec) {
+  const parts = [''];
+  let escaping = false;
+  for (const char of spec) {
+    if (escaping) {
+      parts[parts.length - 1] += char;
+      escaping = false;
+    } else if (char === '\\') {
+      escaping = true;
+    } else if (char === ';') {
+      parts.push('');
+    } else {
+      parts[parts.length - 1] += char;
+    }
+  }
+  if (escaping) return false;
+  const [name, ...options] = parts;
+  const opts = new Map(options.filter(Boolean).map((item) => {
+    const i = item.indexOf('=');
+    return i === -1 ? [item, true] : [item.slice(0, i), item.slice(i + 1)];
+  }));
+  if (['simple-obfs', 'obfs-local', 'obfs'].includes(name) && ['http', 'tls'].includes(opts.get('obfs'))) {
+    proxy.plugin = 'obfs';
+    proxy['plugin-opts'] = { mode: opts.get('obfs') };
+    if (typeof opts.get('obfs-host') === 'string') proxy['plugin-opts'].host = opts.get('obfs-host');
+    return true;
+  }
+  if (name === 'v2ray-plugin' && (!opts.has('mode') || opts.get('mode') === 'websocket') && !opts.has('server')) {
+    const result = { mode: 'websocket' };
+    for (const key of ['host', 'path']) if (typeof opts.get(key) === 'string') result[key] = opts.get(key);
+    if ([true, 'true', '1'].includes(opts.get('tls'))) result.tls = true;
+    if (opts.has('mux') && /^\d+$/.test(String(opts.get('mux')))) result.mux = Number(opts.get('mux')) > 0;
+    proxy.plugin = name;
+    proxy['plugin-opts'] = result;
+    return true;
+  }
+  return false;
 }
 
 function parseHy2(link) {
@@ -249,10 +294,32 @@ function parseLinks(text) {
   return text.split(/\r?\n/).map(parseLink).filter(Boolean);
 }
 
+function singBoxTransport(proxy, transport) {
+  if (transport?.type === 'ws') {
+    proxy.network = 'ws';
+    const opts = { path: transport.path || '/' };
+    if (transport.headers && typeof transport.headers === 'object' && !Array.isArray(transport.headers)) {
+      const headers = Object.fromEntries(Object.entries(transport.headers).flatMap(([name, value]) =>
+        typeof value === 'string' ? [[name, value]]
+          : Array.isArray(value) && value.every((item) => typeof item === 'string') ? [[name, value.join(', ')]] : []));
+      if (Object.keys(headers).length) opts.headers = headers;
+    }
+    if (Number.isInteger(transport.max_early_data) && transport.max_early_data > 0) {
+      opts['max-early-data'] = transport.max_early_data;
+      if (typeof transport.early_data_header_name === 'string') opts['early-data-header-name'] = transport.early_data_header_name;
+    }
+    proxy['ws-opts'] = opts;
+  } else if (transport?.type === 'grpc') {
+    proxy.network = 'grpc';
+    proxy['grpc-opts'] = { 'grpc-service-name': transport.service_name || '' };
+  }
+  return proxy;
+}
+
 function fromSingBox(obj) {
   const out = [];
   for (const o of obj.outbounds || []) {
-    if (!o.server) continue;
+    if (!o?.server) continue;
     const base = { name: o.tag, server: o.server, port: o.server_port };
     if (o.type === 'vless') {
       const p = { ...base, type: 'vless', uuid: o.uuid, udp: true };
@@ -264,9 +331,9 @@ function fromSingBox(obj) {
         if (o.tls.reality?.enabled)
           p['reality-opts'] = { 'public-key': o.tls.reality.public_key, 'short-id': o.tls.reality.short_id || '' };
       }
-      out.push(p);
+      out.push(singBoxTransport(p, o.transport));
     } else if (o.type === 'trojan') {
-      out.push({ ...base, type: 'trojan', password: o.password, sni: o.tls?.server_name, udp: true });
+      out.push(singBoxTransport({ ...base, type: 'trojan', password: o.password, sni: o.tls?.server_name, udp: true }, o.transport));
     } else if (o.type === 'shadowsocks') {
       out.push({ ...base, type: 'ss', cipher: o.method, password: o.password, udp: true });
     } else if (o.type === 'hysteria2') {
@@ -274,7 +341,7 @@ function fromSingBox(obj) {
     } else if (o.type === 'tuic') {
       out.push({ ...base, type: 'tuic', uuid: o.uuid, password: o.password, sni: o.tls?.server_name });
     } else if (o.type === 'vmess') {
-      out.push({ ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' });
+      out.push(singBoxTransport({ ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' }, o.transport));
     }
   }
   return out;

@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { useMemo, useState } from 'react';
 import { Flag, Icon, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
-import { cleanName, countryCode, delayClass, protocolLabel } from '../util';
+import { cleanName, countryCode, delayClass, protocolLabel, serverRegionFilters } from '../util';
 
 const AUTO = 'Авто · лучший';
 const FASTEST_KEY = 'halo:servers-fastest-first';
@@ -18,17 +18,10 @@ export function Servers() {
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
   const nodes = profile?.nodes || [];
 
-  const regions = useMemo(() => {
-    const set = new Map<string, number>();
-    for (const n of nodes) {
-      const c = countryCode(n.name);
-      set.set(c, (set.get(c) || 0) + 1);
-    }
-    return [...set.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
-  }, [nodes]);
+  const { active: activeRegion, visible: regions } = useMemo(() => serverRegionFilters(nodes, region), [nodes, region]);
 
   const list = nodes.filter((n) => {
-    if (region !== 'all' && countryCode(n.name) !== region) return false;
+    if (activeRegion !== 'all' && countryCode(n.name) !== activeRegion) return false;
     const s = q.trim().toLowerCase();
     return !s || n.name.toLowerCase().includes(s) || n.type.toLowerCase().includes(s) || n.server.toLowerCase().includes(s) || countryCode(n.name).toLowerCase() === s;
   });
@@ -87,11 +80,11 @@ export function Servers() {
       </header>
 
       <div className="chips">
-        <button className={`chip ${region === 'all' ? 'on' : ''}`} onClick={() => setRegion('all')}>
+        <button className={`chip ${activeRegion === 'all' ? 'on' : ''}`} onClick={() => setRegion('all')}>
           Все узлы · {nodes.length}
         </button>
         {regions.map(([code, n]) => (
-          <button key={code} className={`chip ${region === code ? 'on' : ''}`} onClick={() => setRegion(code)}>
+          <button key={code} className={`chip ${activeRegion === code ? 'on' : ''}`} onClick={() => setRegion(code)}>
             <Flag code={code} size="sm" /> {n}
           </button>
         ))}
@@ -107,7 +100,7 @@ export function Servers() {
         </motion.button>
       </div>
 
-      <motion.div className="node-grid" variants={listVariants} initial="hidden" animate="show" key={region + q}>
+      <motion.div className="node-grid" variants={listVariants} initial="hidden" animate="show" key={activeRegion + q}>
         {list.length === 0 && <div className="empty">Узлы не найдены. <button className="btn btn-soft" onClick={() => { setQ(''); setRegion('all'); }}>Сбросить поиск и фильтры</button></div>}
         {list.map((n) => {
           const active = n.name === currentNode;

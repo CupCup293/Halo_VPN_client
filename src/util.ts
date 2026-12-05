@@ -65,6 +65,22 @@ export function countryCode(name: string): string {
   return iso ? iso[1] : '··';
 }
 
+/** Keep a selected country visible even when it drops out of the six most common. */
+export function serverRegionFilters(nodes: readonly { name: string }[], selected: string) {
+  const counts = new Map<string, number>();
+  for (const { name } of nodes) {
+    const code = countryCode(name);
+    counts.set(code, (counts.get(code) || 0) + 1);
+  }
+  const ranked = [...counts].sort((a, b) => b[1] - a[1]);
+  const active = counts.has(selected) ? selected : 'all';
+  const visible = ranked.slice(0, 6);
+  if (active !== 'all' && !visible.some(([code]) => code === active)) {
+    visible.splice(5, 1, [active, counts.get(active)!]);
+  }
+  return { active, visible };
+}
+
 /** Имя узла без флага-эмодзи. */
 export function cleanName(name: string): string {
   return name.replace(/[\u{1F1E6}-\u{1F1FF}]/gu, '').trim();
