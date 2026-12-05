@@ -194,3 +194,50 @@ test('загруженные правила нормализуют кирилл�
   ]);
   assert.equal(store.recovered, null);
 });
+
+test('Windows updater offers the release page for missing or mismatched edition assets', async () => {
+  const sum = { name: 'Halo-Setup-2.1.0.exe.sha256', browser_download_url: 'https://dl/checksum' };
+  const exe = { name: 'Halo-Setup-2.1.0.exe', browser_download_url: 'https://dl/installer' };
+  const runs = [
+    { assets: [exe, sum], offline: true, expected: false },
+    { assets: [exe], offline: false, expected: false },
+    { assets: [{ ...exe, browser_download_url: '' }, sum], offline: false, expected: false },
+    { assets: [exe, sum], offline: false, expected: true },
+  ];
+  const page = 'https://github.com/o/r/releases/tag/v2.1.0';
+  for (const { assets, offline, expected } of runs) {
+    const updater = new Updater({
+      currentVersion: '2.0.1', repo: 'o/r', downloadDir: os.tmpdir(), canInstall: true, offline,
+      getFetch: fakeFetch({ 'https://api.github.com/repos/o/r/releases/latest': {
+        body: JSON.stringify({ tag_name: 'v2.1.0', html_url: page, assets }),
+      } }),
+    });
+    const state = await updater.check();
+    assert.equal(state.status, 'available');
+    assert.equal(state.page, page);
+    assert.equal(state.canInstall, expected, JSON.stringify({ assets, offline }));
+    if (!expected) await assert.rejects(updater.download(), /В релизе нет установщика или контрольной суммы/);
+  }
+});
+
+test('Store repairs invalid saved settings field by field without discarding subscriptions', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-store-settings-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const defaults = new Store(dir).data.settings;
+  const profile = { id: 'valid', url: 'https://example.test/', name: 'Profile', proxies: [] };
+  fs.writeFileSync(path.join(dir, 'halo-state.json'), JSON.stringify({
+    profiles: [profile], activeProfileId: profile.id,
+    settings: {
+      mode: 'global', mixedPort: 80000, doh: ['https://invalid.example/'], autoConnect: 'false',
+      updateSubsHours: 42, categories: { rkn: false, youtube: 'false', bogus: true },
+    },
+  }));
+  const repaired = new Store(dir);
+  assert.deepEqual(repaired.data.profiles, [profile]);
+  assert.deepEqual(repaired.data.settings, {
+    ...defaults, mode: 'global', updateSubsHours: 42, categories: { ...defaults.categories, rkn: false },
+  });
+  assert.equal(repaired.recovered, null);
+  repaired.save();
+  assert.deepEqual(new Store(dir).data.settings, repaired.data.settings);
+});

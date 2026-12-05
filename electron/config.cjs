@@ -117,7 +117,7 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
   const rules = [];
 
   for (const rule of appRules) {
-    if (rule.policyBlocked || (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id)) {
+    if (rule.action === 'block' || rule.policyBlocked || (rule.trustedWifi && rule.trustedWifi.id !== uplinks.wifi?.id)) {
       rules.push(`PROCESS-NAME,${rule.process},REJECT`);
     } else if (Object.hasOwn(UPLINKS, rule.action)) {
       rules.push(`PROCESS-NAME,${rule.process},${adapterFor(rule, uplinks, adapters)?.interfaceName ? adapterOutbound(rule) : 'REJECT'}`);
@@ -126,14 +126,14 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
     }
   }
 
-  // 1. Локальные сети — всегда напрямую.
+  // 1. Локальные сети — напрямую, кроме явно заблокированных приложений.
   rules.push('GEOIP,private,DIRECT,no-resolve', 'DOMAIN-SUFFIX,local,DIRECT');
   rules.push(`DOMAIN,${IP_CHECK.direct},DIRECT`, `DOMAIN,${IP_CHECK.vpn},${VPN}`);
 
   // 2. Правила приложений.
   for (const r of appRules) {
     if (r.action === 'vpn') rules.push(...appVpnRules(r.process));
-    else if (r.action && r.action !== 'rules' && ACTION[r.action]) rules.push(`PROCESS-NAME,${r.process},${ACTION[r.action]}`);
+    else if (r.action && r.action !== 'rules' && r.action !== 'block' && ACTION[r.action]) rules.push(`PROCESS-NAME,${r.process},${ACTION[r.action]}`);
   }
 
   // 3. Личные исключения по сайтам.
@@ -195,10 +195,12 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
       bindings.set(name, uplinks[kind]);
     }
   }
-  for (const rule of appRules) {
+  // Effective routes need their named adapters, and the raw primary route
+  // must remain probeable while an application is using its reserve route.
+  for (const rule of [...appRules, ...routingRules]) {
     if (!Object.hasOwn(UPLINKS, rule.action) || !rule.adapterId) continue;
     const adapter = adapterFor(rule, uplinks, adapters);
-    if (adapter) bindings.set(adapterOutbound(rule), adapter);
+    if (adapter?.interfaceName) bindings.set(adapterOutbound(rule), adapter);
   }
   const list = uniqueNames(proxies || []);
   const names = list.map((p) => p.name);

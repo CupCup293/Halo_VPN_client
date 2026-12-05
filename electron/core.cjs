@@ -92,31 +92,71 @@ class Core extends EventEmitter {
       ownerPid: process.pid,
       since: Number.MAX_SAFE_INTEGER,
     }, 15000);
-    const remote = { since: st.seq, failure: '', timer: null, configPath: st.configPath };
+    const remote = { since: st.seq, failure: '', timer: null, configPath: st.configPath, pollEpoch: 0, stopPromise: null };
     this.remote = remote;
-    const poll = async () => {
-      if (this.remote !== remote) return;
-      let s = null;
-      try {
-        s = await this.service.request('status', { since: remote.since });
-      } catch {
-        /* служба пропала — считаем, что ядро остановилось */
-      }
-      if (this.remote !== remote) return;
-      if (s) {
-        remote.since = s.seq;
-        this.onOutput((s.logs || []).join('\n'), remote);
-      }
-      if (!s || !s.running) {
+    this.scheduleRemotePoll(remote, 250);
+    await this.waitApi(remote);
+  }
+
+  scheduleRemotePoll(remote, delay) {
+    const epoch = remote.pollEpoch;
+    clearTimeout(remote.timer);
+    remote.timer = setTimeout(() => this.pollRemote(remote, epoch), delay);
+    remote.timer.unref();
+  }
+
+  async remoteCoreAlive() {
+    try {
+      return Boolean((await this.api('GET', '/version', undefined, AbortSignal.timeout(1000)))?.version);
+    } catch {
+      return false;
+    }
+  }
+
+  async pollRemote(remote, epoch) {
+    const current = () => this.remote === remote && remote.pollEpoch === epoch && !remote.stopPromise;
+    if (!current()) return;
+    let status;
+    try {
+      status = await this.service.request('status', { since: remote.since });
+    } catch { /* check whether the core still answers independently */ }
+    if (!current()) return;
+    if (status) {
+      remote.since = status.seq;
+      this.onOutput((status.logs || []).join('\n'), remote);
+    }
+    if (!status?.running) {
+      const alive = await this.remoteCoreAlive();
+      if (!current()) return;
+      if (!alive) {
         this.remote = null;
         this.stopTraffic();
-        this.emit('exit', { code: s ? s.exitCode : null, reason: remote.failure || (s ? '' : 'служба Halo не отвечает') });
+        this.emit('exit', { code: status?.exitCode ?? null, reason: remote.failure || (status ? '' : 'служба Halo и ядро не отвечают') });
         return;
       }
-      remote.timer = setTimeout(poll, 1000);
-    };
-    remote.timer = setTimeout(poll, 250);
-    await this.waitApi(remote);
+    }
+    this.scheduleRemotePoll(remote, 1000);
+  }
+
+  stopRemote(remote) {
+    if (remote.stopPromise) return remote.stopPromise;
+    clearTimeout(remote.timer);
+    remote.pollEpoch++;
+    const stop = (async () => {
+      try {
+        // The service can take up to five seconds to stop and acknowledge.
+        const status = await this.service.request('stop', {}, 6500);
+        if (status?.running !== false || await this.remoteCoreAlive()) throw new Error('служба не подтвердила остановку');
+        if (this.remote === remote) this.remote = null;
+      } catch (error) {
+        if (this.remote === remote) this.scheduleRemotePoll(remote, 250);
+        throw new Error(`Не удалось остановить ядро через службу Halo: ${error.message}`, { cause: error });
+      } finally {
+        remote.stopPromise = null;
+      }
+    })();
+    remote.stopPromise = stop;
+    return stop;
   }
 
   // Ждём, пока поднимется API.
@@ -151,11 +191,7 @@ class Core extends EventEmitter {
         if (this.stoppingProc === proc) this.stoppingProc = null;
       }
     }
-    if (this.remote) {
-      clearTimeout(this.remote.timer);
-      this.remote = null;
-      await this.service.request('stop').catch(() => {});
-    }
+    if (this.remote) await this.stopRemote(this.remote);
   }
 
   async reload() {

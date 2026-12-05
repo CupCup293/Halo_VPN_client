@@ -82,11 +82,11 @@ function settingsPatch(partial, categoryIds) {
       out[key] = value;
     } else if (key === 'doh') {
       let url;
-      try { url = new URL(String(value)); } catch { url = null; }
+      try { url = typeof value === 'string' ? new URL(value) : null; } catch { url = null; }
       if (!url || url.protocol !== 'https:' || /[\s#,'"]/.test(String(value))) throw new Error('Адрес DoH должен начинаться с https://');
       out[key] = url.toString();
     } else if (key === 'categories') {
-      if (!value || typeof value !== 'object') throw new Error('Некорректные категории');
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Некорректные категории');
       out.categories = {};
       for (const [id, on] of Object.entries(value)) if (categoryIds.includes(id) && typeof on === 'boolean') out.categories[id] = on;
     } else {

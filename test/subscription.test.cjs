@@ -87,3 +87,20 @@ test('sing-box: WebSocket and gRPC transport survive import', () => {
   assert.deepEqual(proxies[1]['grpc-opts'], { 'grpc-service-name': 'edge-service' });
   assert.equal(proxies[2].network, undefined);
 });
+
+test('sing-box: VMess TLS parameters survive independently of the selected transport', () => {
+  const vmess = { type: 'vmess', server: 'server.example', server_port: 443, uuid: 'test' };
+  const { proxies } = parseSubscription(JSON.stringify({ outbounds: [
+    { ...vmess, tag: 'secure', transport: { type: 'ws', path: '/vmess' },
+      tls: { enabled: true, server_name: 'edge.example', alpn: ['http/1.1'], utls: { enabled: true, fingerprint: 'chrome' } } },
+    { ...vmess, tag: 'plain', tls: { enabled: false, server_name: 'not-used.example' } },
+  ] }));
+  assert.equal(proxies[0].tls, true);
+  assert.equal(proxies[0].servername, 'edge.example');
+  assert.deepEqual(proxies[0].alpn, ['http/1.1']);
+  assert.equal(proxies[0]['client-fingerprint'], 'chrome');
+  assert.equal(proxies[0].network, 'ws');
+  assert.equal(proxies[0]['ws-opts'].path, '/vmess');
+  assert.equal(proxies[1].tls, undefined);
+  assert.equal(proxies[1].servername, undefined);
+});
