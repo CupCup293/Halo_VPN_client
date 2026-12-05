@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 
-function load(relative, imports, append = '') {
+function load(relative, imports, append = '', location = { hash: '' }) {
   const filename = path.join(__dirname, '..', relative);
   const source = readFileSync(filename, 'utf8') + append;
   const { outputText } = ts.transpileModule(source, { compilerOptions: {
@@ -17,16 +17,18 @@ function load(relative, imports, append = '') {
     if (Object.hasOwn(imports, id)) return imports[id];
     throw new Error('Unexpected import: ' + id);
   };
-  new Function('require', 'module', 'exports', outputText)(fakeImport, result, result.exports);
+  new Function('require', 'module', 'exports', 'location', outputText)(fakeImport, result, result.exports, location);
   return result.exports;
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function storeFixture() {
+function storeFixture(hash) {
   const writes = [];
   const effects = [];
   const listeners = new Set();
+  let onUpdate;
+  let renderedState = null;
   let finish;
   let reject;
   let hook = 0;
@@ -35,23 +37,29 @@ function storeFixture() {
   const halo = {
     call: () => initial,
     onState: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
-    onDelay: noopSub, onTraffic: noopSub, onError: noopSub, onUpdate: noopSub,
+    onDelay: noopSub, onTraffic: noopSub, onError: noopSub, onUpdate: (fn) => { onUpdate = fn; return () => {}; },
   };
   const react = {
     createContext: () => ({}),
     useState: (v) => {
       const id = hook++;
-      return [id === 0 ? null : v, (next) => { if (id === 0) writes.push(next); }];
+      return [typeof v === 'function' ? v() : v, (next) => {
+        if (id !== 0) return;
+        const value = typeof next === 'function' ? next(renderedState) : next;
+        if (value !== renderedState) writes.push(value);
+        renderedState = value;
+      }];
     },
     useRef: (current) => ({ current }),
     useEffect: (effect) => { effects.push(effect); },
     useCallback: (f) => f,
     useMemo: (f) => f(),
   };
-  const { HaloProvider } = load('src/store.tsx', { react, './api': { halo } });
-  HaloProvider({ children: null });
+  const { HaloProvider } = load('src/store.tsx', { react, './api': { halo } }, '', { hash: hash ?? '' });
+  const tree = HaloProvider({ children: null });
   return {
-    writes, finish, reject,
+    writes, finish, reject, screen: tree.props.value.screen,
+    progress: (update) => onUpdate(update),
     unmount: effects[0](),
     push: (state) => listeners.forEach((fn) => fn(state)),
   };
@@ -75,11 +83,41 @@ test('a renderer that was unmounted does not apply an in-flight initial IPC repl
   assert.deepEqual(renderer.writes, []);
 });
 
-function profileFixture(clipboardError) {
+test('an obsolete desktop screen hash falls back instead of crashing the application', () => {
+  const invalid = storeFixture('#retired-screen');
+  invalid.unmount();
+  const valid = storeFixture('#settings');
+  valid.unmount();
+  assert.equal(invalid.screen, 'home');
+  assert.equal(valid.screen, 'settings');
+});
+
+test('updater progress received during startup is not lost behind an older IPC snapshot', async () => {
+  const renderer = storeFixture();
+  const fresh = { state: 'downloading', progress: 25 };
+  renderer.progress(fresh);
+  renderer.finish({ connected: false, update: { state: 'available' } });
+  await tick();
+  renderer.unmount();
+  assert.deepEqual(renderer.writes, [{ connected: false, update: fresh }]);
+});
+
+test('a later full state event wins over preceding updater progress', async () => {
+  const renderer = storeFixture();
+  renderer.progress({ state: 'downloading', progress: 25 });
+  const live = { connected: false, update: { state: 'ready' } };
+  renderer.push(live);
+  renderer.finish({ connected: false, update: { state: 'available' } });
+  await tick();
+  renderer.unmount();
+  assert.deepEqual(renderer.writes, [live]);
+});
+
+function profileFixture(clipboardError, usage = null) {
   const selections = [];
   const messages = [];
   const renames = [];
-  const profile = { id: 'inactive', name: 'Inactive', nodes: [], url: 'https://example.test/profile' };
+  const profile = { id: 'inactive', name: 'Inactive', nodes: [], url: 'https://example.test/profile', usage };
   const toast = (message) => messages.push(message);
   const clipboard = async () => { if (clipboardError) throw clipboardError; };
   const run = async (channel, arg) => {
@@ -135,6 +173,17 @@ test('a completed clipboard write displays the success message', async () => {
   const copy = find((el) => el.type === 'button' && Array.isArray(el.props.children) && el.props.children.includes(' Ссылка'));
   await copy.props.onClick();
   assert.deepEqual(messages, ['Ссылка подписки скопирована']);
+});
+
+test('profile cards distinguish missing provider metadata from an unlimited plan', () => {
+  const hasText = (card, label) => Boolean(card.find((el) => el.props.children === label));
+  const unknown = profileFixture();
+  assert.equal(hasText(unknown, 'Нет данных о трафике'), true);
+  assert.equal(hasText(unknown, 'Срок неизвестен'), true);
+  assert.equal(hasText(unknown, 'Трафик без ограничений'), false);
+  const unlimited = profileFixture(undefined, { total: 0, upload: 0, download: 0, expire: 0 });
+  assert.equal(hasText(unlimited, 'Трафик без ограничений'), true);
+  assert.equal(hasText(unlimited, 'Без срока'), true);
 });
 
 function importFixture({ clipboard, add }) {

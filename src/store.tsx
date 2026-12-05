@@ -2,7 +2,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { halo, type State, type Traffic, type UpdateState } from './api';
 
-export type Screen = 'home' | 'servers' | 'rules' | 'apps' | 'profiles' | 'connections' | 'settings';
+const SCREENS = ['home', 'servers', 'rules', 'apps', 'profiles', 'connections', 'settings'] as const;
+export type Screen = (typeof SCREENS)[number];
 
 interface Toast {
   id: number;
@@ -35,7 +36,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
   const [traffic, setTraffic] = useState<Traffic>({ up: 0, down: 0 });
   const [history, setHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
-  const [screen, setScreen] = useState<Screen>(() => (location.hash.slice(1) as Screen) || 'home');
+  const [screen, setScreen] = useState<Screen>(() => SCREENS.find((candidate) => location.hash === `#${candidate}`) ?? 'home');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const scope = scopeFor(state?.activeProfileId, state?.connectedAt);
   const scopeRef = useRef(scope);
@@ -114,10 +115,14 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let disposed = false;
     let receivedState = false;
+    let initialized = false;
+    let pendingUpdate: UpdateState | undefined;
     const offs = [
       halo.onState((next) => {
         if (disposed) return;
         receivedState = true;
+        initialized = true;
+        pendingUpdate = undefined;
         setState(next);
       }),
       halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt), (prev) => ({ ...prev, [d.name]: d.delay }))),
@@ -127,11 +132,19 @@ export function HaloProvider({ children }: { children: ReactNode }) {
       }),
       halo.onError((e) => toast(e.message, e.code === 'NEED_ADMIN' ? adminAction : undefined)),
       // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
-      halo.onUpdate?.((update: UpdateState) => setState((s) => (s ? { ...s, update } : s))) ?? (() => {}),
+      halo.onUpdate?.((update: UpdateState) => {
+        if (disposed) return;
+        if (!initialized) pendingUpdate = update;
+        else setState((s) => (s ? { ...s, update } : s));
+      }) ?? (() => {}),
     ];
     // A startup snapshot can resolve after a newer push. Never overwrite it.
     halo.call<State>('state:get').then((snapshot) => {
-      if (!disposed && !receivedState) setState(snapshot);
+      if (!disposed && !receivedState) {
+        initialized = true;
+        setState(pendingUpdate ? { ...snapshot, update: pendingUpdate } : snapshot);
+        pendingUpdate = undefined;
+      }
     }).catch((error: unknown) => {
       if (!disposed && !receivedState) toast(error instanceof Error ? error.message : 'Не удалось загрузить состояние Halo');
     });
