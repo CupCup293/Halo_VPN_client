@@ -21,6 +21,7 @@ const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
+const { geoFetch } = require('./geo-fetch.cjs');
 const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
@@ -240,6 +241,11 @@ async function networkFetch() {
   return (url, options) => ses.fetch(url, options);
 }
 
+function geoNetworkFetch() {
+  return geoFetch((partition) => session.fromPartition(partition),
+    () => connected ? store.data.settings.mixedPort : null);
+}
+
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
 function refreshGeo({ initial = false } = {}) {
   if (geoRun) return geoRun;
@@ -255,11 +261,11 @@ function refreshGeo({ initial = false } = {}) {
         try {
           installedGeo = await installBundledGeo(geoRoot(), resource('geo'), options);
         } catch (error) {
-          installedGeo = await updateGeo(geoRoot(), await networkFetch(), options);
+          installedGeo = await updateGeo(geoRoot(), await geoNetworkFetch(), options);
           installedGeo.reason = ['Встроенный комплект повреждён', installedGeo.reason].filter(Boolean).join(' / ');
         }
       } else {
-        const fetchGeo = await networkFetch();
+        const fetchGeo = await geoNetworkFetch();
         const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
           if (current) throw error;
           return MANIFEST;
