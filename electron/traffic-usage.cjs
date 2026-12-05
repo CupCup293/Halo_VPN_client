@@ -6,6 +6,14 @@ function localDay(now) {
   return `${date.getFullYear()}-${part(date.getMonth() + 1)}-${part(date.getDate())}`;
 }
 
+const counter = (value) => Number.isSafeInteger(value) && value >= 0;
+function restoreTrafficDays(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const valid = Object.entries(value).filter(([day, entries]) => /^\d{4}-\d{2}-\d{2}$/.test(day) && Array.isArray(entries));
+  return Object.fromEntries(valid.map(([day, entries]) => [day, entries.filter((entry) =>
+    typeof entry?.process === 'string' && typeof entry.route === 'string' && counter(entry.up) && counter(entry.down))]));
+}
+
 function sampleTraffic(days, baseline, connections, now = Date.now()) {
   const day = localDay(now);
   const totals = new Map((days[day] || []).map((entry) => [JSON.stringify([entry.process, entry.route]), entry]));
@@ -13,12 +21,14 @@ function sampleTraffic(days, baseline, connections, now = Date.now()) {
   let changed = false;
   for (const connection of connections) {
     const { id, process, observation, upload, download } = connection;
-    if (!Number.isSafeInteger(upload) || upload < 0 || !Number.isSafeInteger(download) || download < 0) continue;
     const previous = baseline.get(id);
+    if (!process || !counter(upload) || !counter(download)) {
+      if (previous) next.set(id, previous);
+      continue;
+    }
     const route = observation?.kind === 'adapter' ? observation.adapter || 'Адаптер'
       : { vpn: 'VPN', direct: 'Напрямую', block: 'Блокировка', unknown: 'Неизвестно' }[observation?.kind] || 'Неизвестно';
     next.set(id, { upload, download });
-    if (!process) continue;
     const delta = (value, old) => old === undefined || value < old ? value : value - old;
     const up = delta(upload, previous?.upload);
     const down = delta(download, previous?.download);
@@ -48,4 +58,4 @@ function trafficTotals(days, from, to) {
   return [...totals.values()].sort((a, b) => (b.up + b.down) - (a.up + a.down));
 }
 
-module.exports = { localDay, sampleTraffic, trafficTotals };
+module.exports = { localDay, sampleTraffic, trafficTotals, restoreTrafficDays };

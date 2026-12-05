@@ -1,6 +1,6 @@
 // Подписки: карточки с остатком трафика и сроком, импорт ссылкой, автообновление.
 import { AnimatePresence, motion } from 'framer-motion';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { halo, type Profile } from '../api';
 import { Card, Flag, Icon, Toggle, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
@@ -10,6 +10,8 @@ export function Profiles() {
   const { state, run, toast } = useHalo();
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState(false);
+  const importPending = useRef(false);
+  const inputRevision = useRef(0);
   const [updating, setUpdating] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
 
@@ -26,30 +28,33 @@ export function Profiles() {
 
   // В поле можно вставить сразу несколько ссылок — через пробел или с новой строки.
   async function importUrl(raw = url) {
-    // Пустое поле — берём ссылку из буфера обмена.
-    if (!raw.trim()) raw = (await run<string>('clipboard:read')) || '';
-    const known = new Set(state!.profiles.map((p) => p.url));
-    const links = [...new Set(raw.match(/https?:\/\/\S+/gi) || [])].filter((u) => !known.has(u));
-    if (!links.length) {
-      return toast(raw.trim() && /https?:\/\//i.test(raw) ? 'Эта подписка уже добавлена' : 'Вставьте ссылку подписки, начинающуюся с http:// или https://');
-    }
+    if (importPending.current) return;
+    importPending.current = true;
     setBusy(true);
-    let added = 0;
-    for (const u of links) if (await run<string>('profile:add', u)) added++;
-    setBusy(false);
-    if (added) {
-      setUrl('');
-      toast(added === 1 ? 'Подписка добавлена' : `Добавлено подписок: ${added} из ${links.length}`);
+    const revision = ++inputRevision.current;
+    try {
+      if (!raw.trim()) raw = (await run<string>('clipboard:read')) || '';
+      const known = new Set(state!.profiles.map((p) => p.url));
+      const links = [...new Set(raw.match(/https?:\/\/\S+/gi) || [])].filter((u) => !known.has(u));
+      if (!links.length) {
+        return toast(raw.trim() && /https?:\/\//i.test(raw) ? 'Эта подписка уже добавлена' : 'Вставьте ссылку подписки, начинающуюся с http:// или https://');
+      }
+      const failed: string[] = [];
+      for (const link of links) if (!(await run<string>('profile:add', link))) failed.push(link);
+      const added = links.length - failed.length;
+      if (inputRevision.current === revision) setUrl(failed.join(' '));
+      if (added) toast(failed.length ? `Добавлено подписок: ${added} из ${links.length}`
+        : added === 1 ? 'Подписка добавлена' : `Добавлено подписок: ${added}`);
+    } finally {
+      importPending.current = false;
+      setBusy(false);
     }
   }
 
   async function pasteClipboard() {
-    try {
-      const text = (await run<string>('clipboard:read')) || '';
-      if (/https?:\/\//i.test(text)) setUrl(text.trim());
-    } catch {
-      /* нет доступа к буферу */
-    }
+    const revision = ++inputRevision.current;
+    const text = (await run<string>('clipboard:read')) || '';
+    if (inputRevision.current === revision && /https?:\/\//i.test(text)) setUrl(text.trim().replace(/\s+/g, ' '));
   }
 
   async function update(id: string) {
@@ -113,7 +118,7 @@ export function Profiles() {
             className="import-input"
             value={url}
             onFocus={() => !url && pasteClipboard()}
-            onChange={(e) => setUrl(e.target.value)}
+            onChange={(e) => { inputRevision.current++; setUrl(e.target.value); }}
             onKeyDown={(e) => e.key === 'Enter' && importUrl()}
             placeholder="Вставьте ссылку (Ctrl+V) или просто нажмите «Импорт» — возьмём из буфера"
           />

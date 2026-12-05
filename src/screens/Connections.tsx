@@ -9,8 +9,11 @@ import { cleanName, formatBytes } from '../util';
 
 export function Connections() {
   const { state, run, history, go, toast } = useHalo();
-  const [list, setList] = useState<Connection[]>([]);
-  const [totals, setTotals] = useState({ up: 0, down: 0 });
+  const scope = state?.connected ? state.connectedAt : null;
+  const [snapshot, setSnapshot] = useState<{ scope: number; list: Connection[]; up: number; down: number } | null>(null);
+  const active = snapshot && snapshot.scope === scope ? snapshot : null;
+  const list = active?.list || [];
+  const totals = active || { up: 0, down: 0 };
   const [q, setQ] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -27,14 +30,14 @@ export function Connections() {
   }
 
   useEffect(() => {
-    if (!state?.connected) return setList([]);
+    if (scope === null) return;
     let alive = true;
     const load = async () => {
       // Опрос раз в 1,5 с: ошибки (ядро перезапускается) не показываем — иначе посыплются одинаковые уведомления.
       const r = await halo.call<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get').catch(() => null);
       if (alive && r) {
-        setList((r.connections || []).sort((a, b) => b.download - a.download));
-        setTotals({ up: r.uploadTotal || 0, down: r.downloadTotal || 0 });
+        setSnapshot({ scope, list: (r.connections || []).slice().sort((a, b) => b.download - a.download),
+          up: r.uploadTotal || 0, down: r.downloadTotal || 0 });
       }
     };
     load();
@@ -43,10 +46,11 @@ export function Connections() {
       alive = false;
       clearInterval(t);
     };
-  }, [state?.connected, run]);
+  }, [scope]);
 
   const query = q.trim().toLowerCase();
-  const shown = list.filter((c) => !query || (c.metadata.host || c.metadata.destinationIP || '').toLowerCase().includes(query) || (c.metadata.process || '').toLowerCase().includes(query)).slice(0, 200);
+  const shown = list.filter((c) => !query || [c.metadata.host, c.metadata.destinationIP, c.metadata.process, c.process]
+    .some((value) => value?.toLowerCase().includes(query))).slice(0, 200);
 
   return (
     <div className="screen">
