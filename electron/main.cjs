@@ -9,7 +9,7 @@ const { startConnection, waitForLocalListeners, shutdownConnection } = require('
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setLinuxAutostart, setSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
@@ -17,13 +17,15 @@ const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./
 const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
+const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
+const { createUpdateFetch } = require('./update-fetch.cjs');
 const { buildBasicConfig } = require('./geo-basic.cjs');
-const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
+const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, manifestRetryMessage, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
 const isDev = !!process.env.VITE_DEV;
@@ -56,6 +58,7 @@ let installedGeo = null;
 let runningWithoutGeo = false;
 let bundledGeoFailed = false;
 let geoCheckedAt = 0;
+let geoRetryAt = 0;
 let crashRecoveryAttempt = 0;
 const CRASH_RETRY_DELAYS = [1000, 3000, 10000];
 let serviceInfo = { installed: false, running: false, outdated: false };
@@ -125,7 +128,7 @@ function publicState() {
     geo: {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
       reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
-      updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+      updating: geoState.updating, error: geoState.error, diagnostic: geoState.diagnostic, bundled: bundledGeo(),
       unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
     coreVersion: 'mihomo 1.19',
@@ -262,13 +265,9 @@ function withAvailableGeo(cfg) {
   return cfg;
 }
 
-/** fetch через VPN при подключении, иначе с системными настройками прокси. */
-async function networkFetch() {
-  const ses = session.fromPartition('halo-update');
-  if (connected) await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
-  else await ses.setProxy({ mode: 'system' });
-  return (url, options) => ses.fetch(url, options);
-}
+/** Обновление приложения использует текущий маршрут, не переключаясь на прямой. */
+const networkFetch = createUpdateFetch((partition) => session.fromPartition(partition),
+  () => connected ? store.data.settings.mixedPort : null);
 
 function geoNetworkFetch() {
   return geoFetch((partition) => session.fromPartition(partition),
@@ -278,11 +277,16 @@ function geoNetworkFetch() {
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
 function refreshGeo({ initial = false, bundledOnly = false } = {}) {
   if (geoRun) return geoRun;
+  if (!initial && Date.now() < geoRetryAt) {
+    return Promise.reject(new Error(manifestRetryMessage(geoRetryAt)));
+  }
   geoState = { updating: true, error: null };
   broadcast();
   geoRun = (async () => {
+    let current;
+    let manifestError;
     try {
-      const current = await selectGeo(geoRoot());
+      current = await selectGeo(geoRoot());
       const options = { binPath: core.binPath, inUse: core.geoDir };
       if (initial && current) {
         installedGeo = current;
@@ -297,18 +301,22 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
       } else {
         const fetchGeo = await geoNetworkFetch();
         const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
+          if (Number.isFinite(error.retryAt)) geoRetryAt = error.retryAt;
           if (current) throw error;
+          manifestError = error;
           return MANIFEST;
         });
+        if (!initial && !manifestError) geoRetryAt = 0;
         installedGeo = current?.version === manifest.version ? current
           : await updateGeo(geoRoot(), fetchGeo, { ...options, manifest });
       }
       geoCheckedAt = Date.now();
-      geoState = { updating: false, error: null };
+      geoState = { updating: false, error: manifestError ? `${manifestError.message} Используется проверенный комплект из версии Halo.` : null, diagnostic: manifestError?.geoDiagnostic };
       return { updated: installedGeo.dir === current?.dir ? [] : ['GeoIP.dat', 'GeoSite.dat'] };
     } catch (error) {
-      geoState = { updating: false, error: error.message };
-      throw error;
+      const message = current ? `${error.message} Установленные геобазы сохранены.` : error.message;
+      geoState = { updating: false, error: message, diagnostic: error.geoDiagnostic };
+      throw new Error(message, { cause: error });
     }
   })().finally(() => { geoRun = null; broadcast(); });
   return geoRun;
@@ -316,7 +324,7 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
 
 let geoAttemptAt = 0;
 function scheduledGeoUpdate() {
-  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP) return;
+  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP || Date.now() < geoRetryAt) return;
   if (Date.now() - Math.max(geoCheckedAt, installedGeo?.updatedAt || 0) < 23 * 3600e3) return;
   // После неудачи не перекачиваем ~100 МБ каждый час: повтор не чаще раза в 3 часа.
   if (Date.now() - geoAttemptAt < 3 * 3600e3) return;
@@ -679,6 +687,8 @@ async function connectNow() {
   if (connected) return;
   if (!store.activeProfile) throw new Error('Сначала добавьте подписку');
   await restoreOwnedSystemProxy();
+  // Do not reuse a still-owned core after an unconfirmed previous shutdown.
+  if (core.running) await core.stop();
   const s = store.data.settings;
   validateExitRules(store.data, s);
   if (s.tun && !(await canTun())) throw needAdminError();
@@ -805,14 +815,29 @@ async function selectProfile(id) {
   if (connected && id === MERGED) scanSubscriptions().catch(() => {});
 }
 
+const profileUpdates = new Map();
+
 async function updateProfile(id) {
-  const p = store.data.profiles.find((x) => x.id === id);
-  if (!p) return;
-  const data = await subFetch(p.url);
-  Object.assign(p, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
-  store.save();
-  if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
-  broadcast();
+  const profile = store.data.profiles.find((x) => x.id === id);
+  if (!profile) return;
+  const { url } = profile;
+  const pending = profileUpdates.get(id);
+  if (pending?.url === url) return pending.promise;
+  const run = { url };
+  run.promise = (async () => {
+    const data = await subFetch(url);
+    // A routing transaction can replace the stored objects while the request is in flight.
+    const current = store.data.profiles.find((x) => x.id === id && x.url === url);
+    if (!current || profileUpdates.get(id) !== run) return;
+    Object.assign(current, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
+    store.save();
+    if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
+    broadcast();
+  })().finally(() => {
+    if (profileUpdates.get(id) === run) profileUpdates.delete(id);
+  });
+  profileUpdates.set(id, run);
+  return run.promise;
 }
 
 async function autoUpdateProfiles() {
@@ -1172,16 +1197,26 @@ async function setSettingsNow(input) {
   if (wasConnected && enableTun && !(await canTun())) throw needAdminError();
   const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
   const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
+  let proxyAttempted = false;
+  const applyLiveProxy = async (enabled, port) => {
+    if (enabled) {
+      await waitForLocalListeners(core, [port]);
+      if (!core.running) throw new Error('Ядро остановилось при включении системного прокси');
+    }
+    proxyAttempted = true;
+    if (!enabled) return restoreOwnedSystemProxy();
+    // A Windows proxy write can fail after changing just part of the registry.
+    // Record ownership before writing so normal cleanup can retry a failed restore.
+    proxySetByUs = true;
+    await setSystemProxy(true, port);
+  };
   try {
     if (restart) await disconnectNow();
     store.data.settings = next;
     if (restart) await connectNow();
     else {
       await applyConfig();
-      if (changeProxy) {
-        await setSystemProxy(next.systemProxy, next.mixedPort);
-        proxySetByUs = next.systemProxy;
-      }
+      if (changeProxy) await applyLiveProxy(next.systemProxy, next.mixedPort);
     }
     store.save();
   } catch (error) {
@@ -1191,11 +1226,14 @@ async function setSettingsNow(input) {
         if (core.running || proxySetByUs) await disconnectNow();
         await connectNow();
       } else {
-        if (changeProxy) {
-          await setSystemProxy(before.systemProxy, before.mixedPort);
-          proxySetByUs = before.systemProxy;
+        const failures = [];
+        if (changeProxy && proxyAttempted) {
+          try { await applyLiveProxy(before.systemProxy, before.mixedPort); }
+          catch (restoreError) { failures.push(restoreError.message); }
         }
-        await applyConfig();
+        try { await applyConfig(); }
+        catch (configError) { failures.push(configError.message); }
+        if (failures.length) throw new Error(failures.join(' / '));
       }
     } catch (rollbackError) {
       broadcast();
@@ -1759,39 +1797,25 @@ function registerIpc() {
     app.quit();
   });
   handle('service:info', refreshService);
-  handle('service:install', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const wasConnected = connected;
-    if (wasConnected && core.viaService) await disconnect();
-    try {
-      await service.install();
-    } finally {
-      await refreshService();
-    }
-    if (wasConnected && !connected) await connect();
+  const serviceActions = createServiceActions({
+    queue: serial,
+    assertWindows: () => {
+      if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
+    },
+    cancelReconnect: () => { autoConnectGeneration++; crashRecoveryAttempt = 0; },
+    connected: () => connected,
+    viaService: () => core.viaService,
+    disconnect: disconnectNow,
+    connect: connectNow,
+    readInfo: () => service.info(),
+    install: () => service.install(),
+    uninstall: () => service.uninstall(),
+    refresh: refreshService,
+    setTun: () => setSettingsNow({ tun: true }),
   });
-  handle('service:enable-tun', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const restart = connected;
-    try {
-      const info = await service.info();
-      if (!info.running || info.outdated) {
-        if (restart && core.viaService) await disconnect();
-        await service.install();
-      }
-      if (connected) await disconnect();
-      await setSettings({ tun: true });
-      if (restart) await connect();
-    } finally { await refreshService(); }
-  });
-  handle('service:uninstall', async () => {
-    if (connected && core.viaService) await disconnect();
-    try {
-      await service.uninstall();
-    } finally {
-      await refreshService();
-    }
-  });
+  handle('service:install', serviceActions.install);
+  handle('service:enable-tun', serviceActions.enableTun);
+  handle('service:uninstall', serviceActions.uninstall);
   handle('open:external', (url) => {
     const safe = validate.externalUrl(url);
     if (!safe) throw new Error('Эту ссылку нельзя открыть');
@@ -1877,7 +1901,15 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
-  store = new Store(app.getPath('userData'));
+  const userData = app.getPath('userData');
+  let proxyRecoveryError;
+  try {
+    await recoverWindowsProxy(userData);
+  } catch (error) {
+    proxySetByUs = true; // Allow the normal cleanup loop and connect retry to try again.
+    proxyRecoveryError = error.message;
+  }
+  store = new Store(userData);
   if (store.recovered) {
     setTimeout(() => notify(APP_NAME, `Файл настроек был повреждён и сброшен. Копия сохранена: ${store.recovered}`), 3000);
   }
@@ -1909,6 +1941,7 @@ app.whenReady().then(async () => {
 
   registerIpc();
   createWindow();
+  if (proxyRecoveryError) notify(APP_NAME, `Не удалось восстановить системный прокси: ${proxyRecoveryError}`);
   tray = new Tray(nativeImage.createFromBuffer(circlePng(32, false)).resize({ width: 16, height: 16 }));
   tray.on('click', showWindow);
   updateTray();

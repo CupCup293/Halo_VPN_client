@@ -34,13 +34,26 @@ function automaticProfile(data, uplinks) {
   return (candidates[0] || data.routingBindings.find((item) => item.networkId === '*')) || null;
 }
 
+// Compare effective policy, not display metadata or property insertion order.
+// Saved profiles intentionally omit app icons and transient route timestamps.
+function routeFingerprint(rule) {
+  if (!rule) return null;
+  const exit = rule.vpnExit;
+  return JSON.stringify([
+    rule.action, rule.adapterId, rule.fallback, rule.returnMode || 'automatic',
+    rule.country, rule.trustedWifi?.id, Boolean(rule.policyBlocked),
+    Boolean(rule.killSwitch), rule.killSwitch ? rule.path?.toLowerCase() : undefined,
+    rule.action === 'vpn' && exit ? [exit.mode, exit.country, exit.name, exit.profileId] : null,
+  ]);
+}
+
 function previewChanges(before, after) {
   const old = new Map(effectiveRules(before).map((rule) => [rule.process.toLowerCase(), rule]));
   const next = new Map(effectiveRules(after).map((rule) => [rule.process.toLowerCase(), rule]));
   return [...new Set([...old.keys(), ...next.keys()])].flatMap((key) => {
     const from = old.get(key);
     const to = next.get(key);
-    return JSON.stringify(from) === JSON.stringify(to) ? [] : [{ process: to?.process || from?.process, from: from?.action || null, to: to?.action || null }];
+    return routeFingerprint(from) === routeFingerprint(to) ? [] : [{ process: to?.process || from?.process, from: from?.action || null, to: to?.action || null }];
   });
 }
 

@@ -3,9 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import { Card, Collapse, Segmented, Toggle } from '../components/ui';
 import { useHalo } from '../store';
 import { halo, type UpdateState } from '../api';
+import { geoDiagnosticReport, updateDiagnosticReport } from '../geo-diagnostics';
 
 export function Settings() {
-  const { state, run } = useHalo();
+  const { state, run, toast } = useHalo();
   const [port, setPort] = useState<string | null>(null);
   const [doh, setDoh] = useState<string | null>(null);
   if (!state) return null;
@@ -13,6 +14,15 @@ export function Settings() {
   const set = (p: object) => run('settings:set', p);
   const windows = (state.platform ?? 'win32') === 'win32';
   const geoHint = state.geo?.waitingReconnect ? 'Переподключите VPN, чтобы применить геобазы.' : 'Загрузите геобазы отдельно ниже.';
+  const geoReport = state.geo?.diagnostic ? geoDiagnosticReport(state.geo.diagnostic, state.version ?? "—", state.geo.version) : '';
+  const copyGeoReport = async () => {
+    try {
+      await halo.call<void>('clipboard:write', geoReport);
+      toast('Отчёт скопирован');
+    } catch {
+      toast('Не удалось скопировать отчёт');
+    }
+  };
 
   return (
     <div className="screen">
@@ -131,6 +141,14 @@ export function Settings() {
                 {state.geo?.updating ? <span className="spinner" /> : null} Обновить сейчас
               </button>
             </Row>
+            {geoReport && (
+              <Row title="Диагностика обновления геобаз">
+                <div className="col gap">
+                  <pre className="muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{geoReport}</pre>
+                  <button className="btn sm" onClick={copyGeoReport}>Копировать отчёт</button>
+                </div>
+              </Row>
+            )}
             <Row title="Обновлять списки ежедневно">
               <Toggle on={s.autoUpdateLists} onChange={(autoUpdateLists) => set({ autoUpdateLists })} />
             </Row>
@@ -193,7 +211,7 @@ function updateHint(u: UpdateState | null | undefined) {
     case 'downloading':
       return `Скачиваем ${u.latest}${u.progress ? ` · ${Math.round(u.progress * 100)}%` : '…'}`;
     case 'ready':
-      return `Версия ${u.latest} скачана и проверена. Halo закроется, установит её и запустится снова`;
+      return u.error || `Версия ${u.latest} скачана и проверена. Halo закроется, установит её и запустится снова`;
     case 'error':
       return u.error || 'Ошибка обновления';
     default:
@@ -203,7 +221,7 @@ function updateHint(u: UpdateState | null | undefined) {
 
 /** Версия Halo и обновление: проверить → скачать (SHA-256 сверяется) → установить и перезапустить. */
 function UpdateRow() {
-  const { state, run } = useHalo();
+  const { state, run, toast } = useHalo();
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState(false);
   if (!state) return null;
@@ -215,6 +233,15 @@ function UpdateRow() {
   };
   const newer = !!u?.latest && u.latest !== u.current && u.status !== 'latest';
   const working = busy || u?.status === 'checking' || u?.status === 'downloading';
+  const report = u?.diagnostic ? updateDiagnosticReport(u.diagnostic, u.current) : '';
+  const copyUpdateReport = async () => {
+    try {
+      await halo.call<void>('clipboard:write', report);
+      toast('Отчёт скопирован');
+    } catch {
+      toast('Не удалось скопировать отчёт');
+    }
+  };
   return (
     <>
       <Row title={`Halo ${state.version ?? u?.current ?? ''}`} hint={updateHint(u)}>
@@ -237,6 +264,14 @@ function UpdateRow() {
           </button>
         </div>
       </Row>
+      {report && (
+        <Row title="Диагностика обновления Halo">
+          <div className="col gap">
+            <pre className="muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{report}</pre>
+            <button className="btn sm" onClick={copyUpdateReport}>Копировать отчёт</button>
+          </div>
+        </Row>
+      )}
       {u?.status === 'downloading' && (
         <div className="update-progress">
           <div style={{ width: `${Math.round((u.progress || 0) * 100)}%` }} />

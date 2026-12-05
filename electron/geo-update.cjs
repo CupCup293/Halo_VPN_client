@@ -29,6 +29,8 @@ function mirrors(kind, version) {
 }
 const GEO_MIRRORS = Object.fromEntries(KINDS.map((kind) => [kind, mirrors(kind, MANIFEST.version)]));
 const MAX_SIZE = 120 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT = 90000;
+const SOURCE_TIMEOUT = 45000;
 const SLOT = /^[a-f0-9-]{36}$/;
 const REVISION = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -71,9 +73,12 @@ async function validateGeo(dir, binPath, manifest = MANIFEST) {
 async function downloadFile(dir, kind, fetchImpl, deadline, manifest) {
   const dest = path.join(dir, TARGET[kind]);
   const errors = [];
-  for (const [index, url] of mirrors(kind, manifest.version).entries()) {
+  const sources = mirrors(kind, manifest.version);
+  const sourceTimeout = Math.min(SOURCE_TIMEOUT, Math.floor(DOWNLOAD_TIMEOUT / sources.length));
+  for (const [index, url] of sources.entries()) {
     if (deadline.aborted) break;
-    const signal = AbortSignal.any([deadline, AbortSignal.timeout(45000)]);
+    // Leave a slice of the global budget for each fallback, including the built-in third source.
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(sourceTimeout)]);
     try {
       const res = await fetchImpl(url, { signal, cache: 'no-store' });
       if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_SIZE) {
@@ -157,7 +162,7 @@ async function install(root, binPath, stage, options = {}) {
 }
 
 function updateGeo(dir, fetchImpl = fetch, options = {}) {
-  const deadline = AbortSignal.timeout(90000);
+  const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT);
   return install(dir, options.binPath, async (stage) => {
     const results = await Promise.allSettled(KINDS.map((kind) => downloadFile(stage, kind, fetchImpl, deadline, options.manifest || MANIFEST)));
     const failures = results.filter((result) => result.status === 'rejected');
@@ -166,21 +171,70 @@ function updateGeo(dir, fetchImpl = fetch, options = {}) {
   }, options);
 }
 
+function manifestRequestError(response, now = Date.now()) {
+  const status = response.status;
+  const retry = response.headers?.get('retry-after')?.trim();
+  const exhausted = response.headers?.get('x-ratelimit-remaining') === '0';
+  const limited = status === 429 || status === 403 && (exhausted || Boolean(retry));
+  if (!limited) return new Error(status === 403
+    ? 'GitHub отклонил запрос манифеста геобаз (HTTP 403)'
+    : `Не удалось получить манифест геобаз (HTTP ${status})`);
+
+  const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry || '');
+  const reset = Number(response.headers?.get('x-ratelimit-reset')) * 1000;
+  const delayUntil = Math.max(now + 60_000, Number.isFinite(retryAt) ? retryAt : 0,
+    exhausted && Number.isFinite(reset) ? reset : 0);
+  return Object.assign(new Error(manifestRetryMessage(delayUntil)), { retryAt: delayUntil });
+}
+
+function manifestRetryMessage(retryAt) {
+  return `GitHub временно ограничил проверку геобаз. Повторите после ${new Date(retryAt).toLocaleString('ru-RU', { hour12: false })}.`;
+}
+
 // Trust the publisher's immutable revision on GitHub, never a checksum from the asset mirror.
 async function latestManifest(fetchImpl, current) {
   const signal = AbortSignal.timeout(12000);
-  const get = async (url) => {
-    const response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
-    if (!response.ok) throw new Error(`Манифест геобаз: HTTP ${response.status}`);
-    return response;
+  const get = async (url, stage, parse) => {
+    const host = new URL(url).hostname;
+    const checkedAt = Date.now();
+    let response;
+    try {
+      response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
+    } catch (cause) {
+      const code = String(cause?.message || '').match(/(?:net::)?ERR_[A-Z0-9_]{1,70}/)?.[0];
+      const reason = signal.aborted ? 'timeout' : 'network';
+      throw Object.assign(new Error(reason === 'timeout' ? 'Истекло время запроса манифеста геобаз' : 'Ошибка сети при проверке манифеста геобаз', { cause }),
+        { geoDiagnostic: { stage, host, checkedAt, reason, code } });
+    }
+    if (!response.ok) {
+      const error = manifestRequestError(response, checkedAt);
+      const remaining = response.headers?.get('x-ratelimit-remaining')?.trim();
+      const reason = error.retryAt ? 'rate-limit' : response.status === 403 ? 'denied' : 'http';
+      error.geoDiagnostic = { stage, host, checkedAt, reason, status: response.status, retryAt: error.retryAt,
+        remaining: remaining && /^\d{1,9}$/.test(remaining) ? Number(remaining) : undefined };
+      throw error;
+    }
+    try {
+      return await parse(response);
+    } catch (cause) {
+      throw Object.assign(new Error('GitHub вернул неверный формат манифеста геобаз', { cause }),
+        { geoDiagnostic: { stage, host, checkedAt, reason: 'invalid', status: response.status } });
+    }
   };
-  const { sha: version } = await (await get(`https://api.github.com/repos/${REPO}/commits/release`)).json();
-  if (!REVISION.test(version || '')) throw new Error('Неверная версия манифеста геобаз');
+  const version = await get(`https://api.github.com/repos/${REPO}/commits/release`, 'revision', async (response) => {
+    const { sha } = await response.json();
+    if (!REVISION.test(sha || '')) throw new Error('Неверная версия манифеста геобаз');
+    return sha;
+  });
   if (current?.version === version) return current;
   if (MANIFEST.version === version) return MANIFEST;
   const hashes = await Promise.all(KINDS.map(async (kind) => {
     const url = `https://raw.githubusercontent.com/${REPO}/${version}/${kind}.dat.sha256sum`;
-    const hash = (await (await get(url)).text()).trim().split(/\s+/)[0];
+    const hash = await get(url, kind, async (response) => {
+      const value = (await response.text()).trim().split(/\s+/)[0];
+      if (!/^[a-f0-9]{64}$/i.test(value || '')) throw new Error('Неверная контрольная сумма');
+      return value;
+    });
     return [kind, hash];
   }));
   const manifest = { version, sha256: Object.fromEntries(hashes) };
@@ -211,4 +265,4 @@ function filterNameserverPolicy(policy, geosite) {
   return out;
 }
 
-module.exports = { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, validateGeo, latestManifest, GEO_MIRRORS, TARGET, MANIFEST };
+module.exports = { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, validateGeo, latestManifest, manifestRequestError, manifestRetryMessage, GEO_MIRRORS, TARGET, MANIFEST };

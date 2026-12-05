@@ -15,6 +15,8 @@ function cleanProxies(list) {
     if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
     const type = String(p.type || '').toLowerCase();
     if (!PROXY_TYPES.has(type) || typeof p.server !== 'string' || !p.server.trim()) continue;
+    // A missing user ID cannot be used by either protocol. Keep the other nodes in a mixed feed.
+    if ((type === 'vless' || type === 'vmess') && (typeof p.uuid !== 'string' || !p.uuid.trim())) continue;
     const port = typeof p.port === 'string' && /^\d+$/.test(p.port.trim()) ? Number(p.port) : p.port;
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     const name = String(p.name ?? `${p.server}:${p.port}`).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
@@ -341,7 +343,16 @@ function fromSingBox(obj) {
     } else if (o.type === 'tuic') {
       out.push({ ...base, type: 'tuic', uuid: o.uuid, password: o.password, sni: o.tls?.server_name });
     } else if (o.type === 'vmess') {
-      out.push(singBoxTransport({ ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' }, o.transport));
+      const p = { ...base, type: 'vmess', uuid: o.uuid, alterId: o.alter_id || 0, cipher: o.security || 'auto' };
+      if (o.tls?.enabled === true) {
+        p.tls = true;
+        if (typeof o.tls.server_name === 'string' && o.tls.server_name) p.servername = o.tls.server_name;
+        if (Array.isArray(o.tls.alpn) && o.tls.alpn.length && o.tls.alpn.every((item) => typeof item === 'string' && item.length)) p.alpn = o.tls.alpn;
+        if (o.tls.utls?.enabled === true && typeof o.tls.utls.fingerprint === 'string' && o.tls.utls.fingerprint) {
+          p['client-fingerprint'] = o.tls.utls.fingerprint;
+        }
+      }
+      out.push(singBoxTransport(p, o.transport));
     }
   }
   return out;
@@ -357,7 +368,9 @@ function parseBody(text) {
   const body = text.trim();
   if (body.startsWith('{')) {
     try {
-      return { proxies: fromSingBox(JSON.parse(body)), format: 'sing-box JSON' };
+      const doc = JSON.parse(body);
+      if (Array.isArray(doc.proxies)) return { proxies: doc.proxies, format: 'Clash JSON' };
+      if (Array.isArray(doc.outbounds)) return { proxies: fromSingBox(doc), format: 'sing-box JSON' };
     } catch {
       /* не JSON */
     }

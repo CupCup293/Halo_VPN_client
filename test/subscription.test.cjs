@@ -87,3 +87,41 @@ test('sing-box: WebSocket and gRPC transport survive import', () => {
   assert.deepEqual(proxies[1]['grpc-opts'], { 'grpc-service-name': 'edge-service' });
   assert.equal(proxies[2].network, undefined);
 });
+
+test('sing-box: VMess TLS parameters survive independently of the selected transport', () => {
+  const vmess = { type: 'vmess', server: 'server.example', server_port: 443, uuid: 'test' };
+  const { proxies } = parseSubscription(JSON.stringify({ outbounds: [
+    { ...vmess, tag: 'secure', transport: { type: 'ws', path: '/vmess' },
+      tls: { enabled: true, server_name: 'edge.example', alpn: ['http/1.1'], utls: { enabled: true, fingerprint: 'chrome' } } },
+    { ...vmess, tag: 'plain', tls: { enabled: false, server_name: 'not-used.example' } },
+  ] }));
+  assert.equal(proxies[0].tls, true);
+  assert.equal(proxies[0].servername, 'edge.example');
+  assert.deepEqual(proxies[0].alpn, ['http/1.1']);
+  assert.equal(proxies[0]['client-fingerprint'], 'chrome');
+  assert.equal(proxies[0].network, 'ws');
+  assert.equal(proxies[0]['ws-opts'].path, '/vmess');
+  assert.equal(proxies[1].tls, undefined);
+  assert.equal(proxies[1].servername, undefined);
+});
+
+test('Clash subscriptions in JSON retain their proxy list and reject disallowed node types', () => {
+  const { proxies, format } = parseSubscription(JSON.stringify({ proxies: [
+    { name: 'JSON node', server: 'node.example', port: '8443', type: 'ss', cipher: 'aes-128-gcm', password: 'test' },
+    { name: 'Not a proxy', server: 'node.example', port: 443, type: 'direct' },
+  ] }));
+  assert.equal(format, 'Clash JSON');
+  assert.deepEqual(proxies.map(({ name, port }) => [name, port]), [['JSON node', 8443]]);
+});
+
+test('incomplete VMess and VLESS nodes do not survive import alongside valid nodes', () => {
+  const body = [
+    'proxies:',
+    "  - {name: missing-id, type: vmess, server: vm.example, port: 443}",
+    "  - {name: blank-id, type: vless, server: vl.example, port: 443, uuid: ' '}",
+    '  - {name: numeric-id, type: vless, server: vl.example, port: 443, uuid: 1234}',
+    "  - {name: good-id, type: vmess, server: vm.example, port: 443, uuid: '11111111-2222-4333-8444-555555555555'}",
+    "  - {name: normal, type: ss, server: ss.example, port: 443, cipher: aes-128-gcm, password: 'test'}",
+  ].join('\n');
+  assert.deepEqual(parseSubscription(body).proxies.map((p) => p.name), ['good-id', 'normal']);
+});

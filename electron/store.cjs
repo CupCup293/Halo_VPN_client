@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES, uniqueNames } = require('./config.cjs');
 const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
-const { userSites } = require('./validate.cjs');
+const { settingsPatch, userSites } = require('./validate.cjs');
 
 const EMPTY = {
   profiles: [], // { id, name, url, format, proxies, usage, updatedAt, supportUrl }
@@ -25,6 +25,24 @@ const EMPTY = {
   trafficUsage: {},
 };
 
+function restoreSettings(saved) {
+  const defaults = structuredClone(DEFAULT_SETTINGS);
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return defaults;
+  const categoryIds = Object.keys(DEFAULT_CATEGORIES);
+  // Match the UI validator, but recover one field at a time so a damaged value never discards other settings.
+  for (const [key, value] of Object.entries(saved)) {
+    if (!Object.hasOwn(defaults, key)) continue;
+    try {
+      const clean = settingsPatch({ [key]: value }, categoryIds);
+      if (key === 'categories') Object.assign(defaults.categories, clean.categories);
+      else defaults[key] = clean[key];
+    } catch {
+      // Keep the default for this field.
+    }
+  }
+  return defaults;
+}
+
 class Store {
   constructor(dir) {
     this.file = path.join(dir, 'halo-state.json');
@@ -42,7 +60,7 @@ class Store {
       this.data = {
         ...this.data,
         ...saved,
-        settings: { ...DEFAULT_SETTINGS, ...saved.settings, categories: { ...DEFAULT_CATEGORIES, ...saved.settings?.categories } },
+        settings: restoreSettings(saved.settings),
       };
       for (const key of ['profiles', 'appRules', 'userSites', 'networkEvents', 'routingProfiles', 'routingGroups', 'routingBindings']) {
         if (!Array.isArray(this.data[key])) this.data[key] = structuredClone(EMPTY[key]);
