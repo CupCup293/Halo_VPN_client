@@ -78,26 +78,45 @@ test('Windows PowerShell reports a narrowed firewall rule as partial, never conf
   skip: process.platform !== 'win32',
 }, () => {
   const name = 'HaloVPN-App-' + createHash('sha256').update(executable.toLowerCase()).digest('hex').slice(0, 32);
-  const run = (protocol, localPort, interfaceAlias, service) => {
-    const program = [
-      '$ErrorActionPreference = "Stop"',
-      'function Get-NetFirewallRule { [pscustomobject]@{ Name="' + name + '"; Group="Halo VPN Application Protection"; Action="Block"; Direction="Outbound"; Enabled="True"; Profile="Any" } }',
-      'function Get-NetFirewallProfile { [pscustomobject]@{ Enabled="True"; AllowLocalFirewallRules="True" } }',
-      'function Get-NetFirewallApplicationFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Program="' + executable + '" } } }',
-      'function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ LocalAddress="Any"; RemoteAddress=@("0.0.0.0-126.255.255.255","128.0.0.0-255.255.255.255","::/0") } } }',
-      'function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Protocol="' + protocol + '"; LocalPort="' + localPort + '"; RemotePort="Any" } } }',
-      'function Get-NetFirewallInterfaceFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ InterfaceAlias="' + interfaceAlias + '" } } }',
-      'function Get-NetFirewallInterfaceTypeFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ InterfaceType="Any" } } }',
-      'function Get-NetFirewallServiceFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Service="' + service + '" } } }',
-      statusScript(executable),
-    ].join('\n');
-    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(program, 'utf16le').toString('base64')], {
-      encoding: 'utf8', windowsHide: true, timeout: 5000,
-    }).trim();
-  };
-  assert.equal(run('Any', 'Any', 'Any', 'Any'), 'configured');
-  assert.equal(run('TCP', 'Any', 'Any', 'Any'), 'partial');
-  assert.equal(run('Any', '443', 'Any', 'Any'), 'partial');
-  assert.equal(run('Any', 'Any', 'Ethernet', 'Any'), 'partial');
-  assert.equal(run('Any', 'Any', 'Any', 'Dnscache'), 'partial');
+  // Load the stubs once; leave automatic module loading disabled so a missing
+  // stub fails immediately rather than querying the runner's real firewall.
+  const program = [
+    '$ErrorActionPreference = "Stop"',
+    '$PSModuleAutoLoadingPreference = "None"',
+    'function Get-NetFirewallRule { param([string]$PolicyStore) [pscustomobject]@{ Name="' + name + '"; Group="Halo VPN Application Protection"; Action="Block"; Direction="Outbound"; Enabled="True"; Profile="Any" } }',
+    'function Get-NetFirewallProfile { param([string]$PolicyStore) [pscustomobject]@{ Enabled="True"; AllowLocalFirewallRules="True" } }',
+    'function Get-NetFirewallApplicationFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Program="' + executable + '" } } }',
+    'function Get-NetFirewallAddressFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ LocalAddress="Any"; RemoteAddress=@("0.0.0.0-126.255.255.255","128.0.0.0-255.255.255.255","::/0") } } }',
+    'function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Protocol=$script:fixture.Protocol; LocalPort=$script:fixture.LocalPort; RemotePort="Any" } } }',
+    'function Get-NetFirewallInterfaceFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ InterfaceAlias=$script:fixture.InterfaceAlias } } }',
+    'function Get-NetFirewallInterfaceTypeFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ InterfaceType="Any" } } }',
+    'function Get-NetFirewallServiceFilter { param([Parameter(ValueFromPipeline=$true)]$item) process { [pscustomobject]@{ Service=$script:fixture.Service } } }',
+    'foreach ($command in @("Get-NetFirewallRule","Get-NetFirewallProfile","Get-NetFirewallApplicationFilter","Get-NetFirewallAddressFilter","Get-NetFirewallPortFilter","Get-NetFirewallInterfaceFilter","Get-NetFirewallInterfaceTypeFilter","Get-NetFirewallServiceFilter")) {',
+    '  if ((Get-Command $command).CommandType -ne "Function") { throw "Missing firewall stub: $command" }',
+    '}',
+    'function Test-FixtureStatus {',
+    statusScript(executable),
+    '}',
+    '$cases = @(',
+    '  @{ Name="unrestricted"; Protocol="Any"; LocalPort="Any"; InterfaceAlias="Any"; Service="Any" }',
+    '  @{ Name="protocol"; Protocol="TCP"; LocalPort="Any"; InterfaceAlias="Any"; Service="Any" }',
+    '  @{ Name="port"; Protocol="Any"; LocalPort="443"; InterfaceAlias="Any"; Service="Any" }',
+    '  @{ Name="interface"; Protocol="Any"; LocalPort="Any"; InterfaceAlias="Ethernet"; Service="Any" }',
+    '  @{ Name="service"; Protocol="Any"; LocalPort="Any"; InterfaceAlias="Any"; Service="Dnscache" }',
+    ')',
+    'foreach ($case in $cases) {',
+    '  $script:fixture = $case',
+    '  "{0}={1}" -f $case.Name, (Test-FixtureStatus)',
+    '}',
+  ].join('\n');
+  const output = execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(program, 'utf16le').toString('base64')], {
+    encoding: 'utf8', windowsHide: true, timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim().split(/\r?\n/);
+  assert.deepEqual(output, [
+    'unrestricted=configured',
+    'protocol=partial',
+    'port=partial',
+    'interface=partial',
+    'service=partial',
+  ]);
 });
