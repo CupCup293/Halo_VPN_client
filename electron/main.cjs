@@ -127,7 +127,7 @@ function publicState() {
     geo: {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
       reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
-      updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+      updating: geoState.updating, error: geoState.error, diagnostic: geoState.diagnostic, bundled: bundledGeo(),
       unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
     coreVersion: 'mihomo 1.19',
@@ -314,11 +314,11 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
           : await updateGeo(geoRoot(), fetchGeo, { ...options, manifest });
       }
       geoCheckedAt = Date.now();
-      geoState = { updating: false, error: manifestError ? `${manifestError.message} Используется проверенный комплект из версии Halo.` : null };
+      geoState = { updating: false, error: manifestError ? `${manifestError.message} Используется проверенный комплект из версии Halo.` : null, diagnostic: manifestError?.geoDiagnostic };
       return { updated: installedGeo.dir === current?.dir ? [] : ['GeoIP.dat', 'GeoSite.dat'] };
     } catch (error) {
       const message = current ? `${error.message} Установленные геобазы сохранены.` : error.message;
-      geoState = { updating: false, error: message };
+      geoState = { updating: false, error: message, diagnostic: error.geoDiagnostic };
       throw new Error(message, { cause: error });
     }
   })().finally(() => { geoRun = null; broadcast(); });

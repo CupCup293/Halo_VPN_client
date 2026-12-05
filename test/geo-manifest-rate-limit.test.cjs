@@ -43,3 +43,30 @@ test('cooldown preserves the verified existing pair and suppresses repeated mani
   assert.equal(context.installedGeo, current);
   assert.equal(context.core.geoDir, current.dir);
 });
+
+test('an error at checksum stage carries only safe manifest diagnostic fields', async () => {
+  const fetch = async (url) => {
+    if (new URL(url).hostname === 'api.github.com') return Response.json({ sha: 'b'.repeat(40) });
+    return new Response('body must not be copied: secret=private', { status: 403 });
+  };
+  await assert.rejects(latestManifest(fetch), (error) => {
+    const d = error.geoDiagnostic;
+    return d.host === 'raw.githubusercontent.com' && /^(geoip|geosite)$/.test(d.stage) &&
+      d.status === 403 && d.reason === 'denied' && !JSON.stringify(d).includes('secret=');
+  });
+});
+
+test('diagnostic formatter renders stage, host and HTTP without echoing arbitrary fields', () => {
+  const { geoDiagnosticReport } = require('../src/geo-diagnostics.ts');
+  const report = geoDiagnosticReport({
+    stage: 'revision', host: 'api.github.com', checkedAt: 1_700_000_000_000, reason: 'rate-limit',
+    status: 403, remaining: 0, retryAt: 1_700_000_120_000,
+    code: 'secret: should never be copied', unknown: 'https://private.example/subscription?id=secret',
+  }, '2.0.1', 'a'.repeat(40));
+  assert.match(report, /Получение версии геобаз/);
+  assert.match(report, /api.github.com/);
+  assert.match(report, /HTTP: 403/);
+  assert.match(report, /Остаток запросов GitHub: 0/);
+  assert.match(report, /Следующая попытка после:/);
+  assert.doesNotMatch(report, /secret|private\.example/);
+});

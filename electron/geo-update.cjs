@@ -194,18 +194,47 @@ function manifestRetryMessage(retryAt) {
 // Trust the publisher's immutable revision on GitHub, never a checksum from the asset mirror.
 async function latestManifest(fetchImpl, current) {
   const signal = AbortSignal.timeout(12000);
-  const get = async (url) => {
-    const response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
-    if (!response.ok) throw manifestRequestError(response);
-    return response;
+  const get = async (url, stage, parse) => {
+    const host = new URL(url).hostname;
+    const checkedAt = Date.now();
+    let response;
+    try {
+      response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
+    } catch (cause) {
+      const code = String(cause?.message || '').match(/(?:net::)?ERR_[A-Z0-9_]{1,70}/)?.[0];
+      const reason = signal.aborted ? 'timeout' : 'network';
+      throw Object.assign(new Error(reason === 'timeout' ? 'Истекло время запроса манифеста геобаз' : 'Ошибка сети при проверке манифеста геобаз', { cause }),
+        { geoDiagnostic: { stage, host, checkedAt, reason, code } });
+    }
+    if (!response.ok) {
+      const error = manifestRequestError(response, checkedAt);
+      const remaining = response.headers?.get('x-ratelimit-remaining')?.trim();
+      const reason = error.retryAt ? 'rate-limit' : response.status === 403 ? 'denied' : 'http';
+      error.geoDiagnostic = { stage, host, checkedAt, reason, status: response.status, retryAt: error.retryAt,
+        remaining: remaining && /^\d{1,9}$/.test(remaining) ? Number(remaining) : undefined };
+      throw error;
+    }
+    try {
+      return await parse(response);
+    } catch (cause) {
+      throw Object.assign(new Error('GitHub вернул неверный формат манифеста геобаз', { cause }),
+        { geoDiagnostic: { stage, host, checkedAt, reason: 'invalid', status: response.status } });
+    }
   };
-  const { sha: version } = await (await get(`https://api.github.com/repos/${REPO}/commits/release`)).json();
-  if (!REVISION.test(version || '')) throw new Error('Неверная версия манифеста геобаз');
+  const version = await get(`https://api.github.com/repos/${REPO}/commits/release`, 'revision', async (response) => {
+    const { sha } = await response.json();
+    if (!REVISION.test(sha || '')) throw new Error('Неверная версия манифеста геобаз');
+    return sha;
+  });
   if (current?.version === version) return current;
   if (MANIFEST.version === version) return MANIFEST;
   const hashes = await Promise.all(KINDS.map(async (kind) => {
     const url = `https://raw.githubusercontent.com/${REPO}/${version}/${kind}.dat.sha256sum`;
-    const hash = (await (await get(url)).text()).trim().split(/\s+/)[0];
+    const hash = await get(url, kind, async (response) => {
+      const value = (await response.text()).trim().split(/\s+/)[0];
+      if (!/^[a-f0-9]{64}$/i.test(value || '')) throw new Error('Неверная контрольная сумма');
+      return value;
+    });
     return [kind, hash];
   }));
   const manifest = { version, sha256: Object.fromEntries(hashes) };
