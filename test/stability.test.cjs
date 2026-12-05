@@ -231,7 +231,7 @@ test('локальный прокси Kill Switch идёт через узел �
     cfg['proxy-groups'].pop();
     cfg.dns.enable = false;
     core.writeConfig(toYaml(cfg));
-    function request(target = '/', keepOpen = false) {
+    function request(target = '/', keepOpen = false, timeout = 3500) {
       return new Promise((resolve, reject) => {
         const req = http.get({
           host: '127.0.0.1', port, path: `http://127.0.0.1:9${target}`,
@@ -250,12 +250,26 @@ test('локальный прокси Kill Switch идёт через узел �
           res.on('error', reject);
         });
         req.on('error', reject);
-        req.setTimeout(3500, () => req.destroy(new Error('таймаут прокси')));
+        req.setTimeout(timeout, () => req.destroy(new Error('таймаут прокси')));
       });
+    }
+    // The listener can accept TCP while mihomo is still loading providers with
+    // external tunnel traffic suspended. Verify the actual fixture route before
+    // opening each stream; never retry the failure assertions below.
+    async function assertProtectedRouteReady() {
+      const deadline = Date.now() + 3000;
+      const expected = { status: 200, body: 'via-halo\n' };
+      let result;
+      do {
+        result = await request('/', false, Math.max(1, deadline - Date.now()));
+        if (result.status !== 502 || !core.running || Date.now() >= deadline) break;
+        await wait(50);
+      } while (Date.now() < deadline);
+      assert.deepEqual(result, expected);
     }
     await core.start();
     await waitForLocalListeners(core, [port]);
-    assert.deepEqual(await request(), { status: 200, body: 'via-halo\n' });
+    await assertProtectedRouteReady();
     const live = await request('/stream', true);
     assert.equal(live.status, 200);
     await core.stop();
@@ -263,6 +277,7 @@ test('локальный прокси Kill Switch идёт через узел �
     await assert.rejects(request(), { code: 'ECONNREFUSED' });
     await core.start();
     await waitForLocalListeners(core, [port]);
+    await assertProtectedRouteReady();
     const liveBeforeCrash = await request('/stream', true);
     assert.equal(liveBeforeCrash.status, 200);
     const exited = once(core, 'exit');
