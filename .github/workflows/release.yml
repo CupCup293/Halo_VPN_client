@@ -144,10 +144,22 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           tag="v$VERSION"
+          # gh release create ignores --target when a tag already exists.
+          # Refuse to attach binaries from a different commit to that tag.
+          refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          tagged_commit=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '
+            $2 == ref { tag = $1 }
+            $2 == (ref "^{}") { commit = $1 }
+            END { print commit ? commit : tag }
+          ')
+          if [[ -n "$tagged_commit" && "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Тег $tag указывает на другой коммит ($tagged_commit вместо $GITHUB_SHA)"
+            exit 1
+          fi
           cd dist-release
           for f in *.sha256; do sha256sum --check "$f"; done
           # Описание релиза — раздел этой версии из CHANGELOG.md.
-          awk -v v="## $VERSION" '$0 ~ "^## " { p = index($0, v) == 1; next } p' ../CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          awk -v v="$VERSION" '$1 == "##" { p = ($2 == v); next } p' ../CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md" || echo "Halo VPN $tag" > "$RUNNER_TEMP/notes.md"
           if gh release view "$tag" >/dev/null 2>&1; then
             if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = false ]; then
