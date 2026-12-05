@@ -14,14 +14,37 @@ const args = (script) => ['-NoProfile', '-NonInteractive', '-EncodedCommand', en
 const ruleName = (exePath) => 'HaloVPN-App-' + createHash('sha256').update(exePath.toLowerCase()).digest('hex').slice(0, 32);
 const unavailableProfiles = 'Where-Object { $_.Enabled -ne "True" -or $_.AllowLocalFirewallRules -eq "False" }';
 
+const fullFilterChecks = [
+  ['port', 'Protocol', ['Any', '256']],
+  ['port', 'LocalPort', ['Any']],
+  ['port', 'RemotePort', ['Any']],
+  ['address', 'LocalAddress', ['Any']],
+  ['interface', 'InterfaceAlias', ['Any']],
+  ['interfaceType', 'InterfaceType', ['Any']],
+  ['service', 'Service', ['Any']],
+];
+
+function fullFilterPredicate() {
+  return fullFilterChecks.map(([group, property, values]) => {
+    const ref = `$${group}.${property}`;
+    return `(@(${ref}).Count -eq 1 -and ([string](${ref}) -in @(${values.map(quote).join(',')})))`;
+  }).join(' -and ');
+}
+
 function statusScript(exePath) {
   return [
     `$rule = Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object Name -eq ${quote(ruleName(exePath))}`,
     'if (!$rule) { return "absent" }',
+    'if (@($rule).Count -ne 1) { return "partial" }',
     '$profiles = Get-NetFirewallProfile -PolicyStore ActiveStore',
     '$program = ($rule | Get-NetFirewallApplicationFilter).Program',
-    '$addresses = ($rule | Get-NetFirewallAddressFilter).RemoteAddress',
-    `if ($rule.Group -eq ${quote(GROUP)} -and $rule.Action -eq "Block" -and $rule.Direction -eq "Outbound" -and $rule.Enabled -eq "True" -and $rule.Profile -eq "Any" -and $program -eq ${quote(exePath)} -and !($profiles | ${unavailableProfiles}) -and $addresses.Count -eq 3 -and !((${REMOTE.map(quote).join(',')}) | Where-Object { $_ -notin $addresses })) { return "configured" }; return "partial"`,
+    '$address = $rule | Get-NetFirewallAddressFilter',
+    '$addresses = $address.RemoteAddress',
+    '$port = $rule | Get-NetFirewallPortFilter',
+    '$interface = $rule | Get-NetFirewallInterfaceFilter',
+    '$interfaceType = $rule | Get-NetFirewallInterfaceTypeFilter',
+    '$service = $rule | Get-NetFirewallServiceFilter',
+    `if ($rule.Group -eq ${quote(GROUP)} -and $rule.Action -eq "Block" -and $rule.Direction -eq "Outbound" -and $rule.Enabled -eq "True" -and $rule.Profile -eq "Any" -and $program -eq ${quote(exePath)} -and !($profiles | ${unavailableProfiles}) -and $addresses.Count -eq 3 -and !( (${REMOTE.map(quote).join(',')}) | Where-Object { $_ -notin $addresses }) -and ${fullFilterPredicate()}) { return "configured" }; return "partial"`,
   ].join('\n');
 }
 
@@ -77,4 +100,4 @@ async function configureFirewall(exePath, enabled) {
   return enabled ? 'configured' : 'absent';
 }
 
-module.exports = { configureFirewall, firewallStatus };
+module.exports = { configureFirewall, firewallStatus, statusScript };
