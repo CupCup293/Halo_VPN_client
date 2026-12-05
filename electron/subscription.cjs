@@ -15,6 +15,8 @@ function cleanProxies(list) {
     if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
     const type = String(p.type || '').toLowerCase();
     if (!PROXY_TYPES.has(type) || typeof p.server !== 'string' || !p.server.trim()) continue;
+    // A missing user ID cannot be used by either protocol. Keep the other nodes in a mixed feed.
+    if ((type === 'vless' || type === 'vmess') && (typeof p.uuid !== 'string' || !p.uuid.trim())) continue;
     const port = typeof p.port === 'string' && /^\d+$/.test(p.port.trim()) ? Number(p.port) : p.port;
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     const name = String(p.name ?? `${p.server}:${p.port}`).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200);
@@ -366,7 +368,9 @@ function parseBody(text) {
   const body = text.trim();
   if (body.startsWith('{')) {
     try {
-      return { proxies: fromSingBox(JSON.parse(body)), format: 'sing-box JSON' };
+      const doc = JSON.parse(body);
+      if (Array.isArray(doc.proxies)) return { proxies: doc.proxies, format: 'Clash JSON' };
+      if (Array.isArray(doc.outbounds)) return { proxies: fromSingBox(doc), format: 'sing-box JSON' };
     } catch {
       /* не JSON */
     }
