@@ -29,6 +29,8 @@ function mirrors(kind, version) {
 }
 const GEO_MIRRORS = Object.fromEntries(KINDS.map((kind) => [kind, mirrors(kind, MANIFEST.version)]));
 const MAX_SIZE = 120 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT = 90000;
+const SOURCE_TIMEOUT = 45000;
 const SLOT = /^[a-f0-9-]{36}$/;
 const REVISION = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -71,9 +73,12 @@ async function validateGeo(dir, binPath, manifest = MANIFEST) {
 async function downloadFile(dir, kind, fetchImpl, deadline, manifest) {
   const dest = path.join(dir, TARGET[kind]);
   const errors = [];
-  for (const [index, url] of mirrors(kind, manifest.version).entries()) {
+  const sources = mirrors(kind, manifest.version);
+  const sourceTimeout = Math.min(SOURCE_TIMEOUT, Math.floor(DOWNLOAD_TIMEOUT / sources.length));
+  for (const [index, url] of sources.entries()) {
     if (deadline.aborted) break;
-    const signal = AbortSignal.any([deadline, AbortSignal.timeout(45000)]);
+    // Leave a slice of the global budget for each fallback, including the built-in third source.
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(sourceTimeout)]);
     try {
       const res = await fetchImpl(url, { signal, cache: 'no-store' });
       if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_SIZE) {
@@ -157,7 +162,7 @@ async function install(root, binPath, stage, options = {}) {
 }
 
 function updateGeo(dir, fetchImpl = fetch, options = {}) {
-  const deadline = AbortSignal.timeout(90000);
+  const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT);
   return install(dir, options.binPath, async (stage) => {
     const results = await Promise.allSettled(KINDS.map((kind) => downloadFile(stage, kind, fetchImpl, deadline, options.manifest || MANIFEST)));
     const failures = results.filter((result) => result.status === 'rejected');
