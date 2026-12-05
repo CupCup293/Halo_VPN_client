@@ -24,7 +24,7 @@ const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
 const { buildBasicConfig } = require('./geo-basic.cjs');
-const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
+const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, manifestRetryMessage, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
 const isDev = !!process.env.VITE_DEV;
@@ -57,6 +57,7 @@ let installedGeo = null;
 let runningWithoutGeo = false;
 let bundledGeoFailed = false;
 let geoCheckedAt = 0;
+let geoRetryAt = 0;
 let crashRecoveryAttempt = 0;
 const CRASH_RETRY_DELAYS = [1000, 3000, 10000];
 let serviceInfo = { installed: false, running: false, outdated: false };
@@ -126,7 +127,7 @@ function publicState() {
     geo: {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
       reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
-      updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+      updating: geoState.updating, error: geoState.error, diagnostic: geoState.diagnostic, bundled: bundledGeo(),
       unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
     coreVersion: 'mihomo 1.19',
@@ -279,11 +280,16 @@ function geoNetworkFetch() {
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
 function refreshGeo({ initial = false, bundledOnly = false } = {}) {
   if (geoRun) return geoRun;
+  if (!initial && Date.now() < geoRetryAt) {
+    return Promise.reject(new Error(manifestRetryMessage(geoRetryAt)));
+  }
   geoState = { updating: true, error: null };
   broadcast();
   geoRun = (async () => {
+    let current;
+    let manifestError;
     try {
-      const current = await selectGeo(geoRoot());
+      current = await selectGeo(geoRoot());
       const options = { binPath: core.binPath, inUse: core.geoDir };
       if (initial && current) {
         installedGeo = current;
@@ -298,18 +304,22 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
       } else {
         const fetchGeo = await geoNetworkFetch();
         const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
+          if (Number.isFinite(error.retryAt)) geoRetryAt = error.retryAt;
           if (current) throw error;
+          manifestError = error;
           return MANIFEST;
         });
+        if (!initial && !manifestError) geoRetryAt = 0;
         installedGeo = current?.version === manifest.version ? current
           : await updateGeo(geoRoot(), fetchGeo, { ...options, manifest });
       }
       geoCheckedAt = Date.now();
-      geoState = { updating: false, error: null };
+      geoState = { updating: false, error: manifestError ? `${manifestError.message} Используется проверенный комплект из версии Halo.` : null, diagnostic: manifestError?.geoDiagnostic };
       return { updated: installedGeo.dir === current?.dir ? [] : ['GeoIP.dat', 'GeoSite.dat'] };
     } catch (error) {
-      geoState = { updating: false, error: error.message };
-      throw error;
+      const message = current ? `${error.message} Установленные геобазы сохранены.` : error.message;
+      geoState = { updating: false, error: message, diagnostic: error.geoDiagnostic };
+      throw new Error(message, { cause: error });
     }
   })().finally(() => { geoRun = null; broadcast(); });
   return geoRun;
@@ -317,7 +327,7 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
 
 let geoAttemptAt = 0;
 function scheduledGeoUpdate() {
-  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP) return;
+  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP || Date.now() < geoRetryAt) return;
   if (Date.now() - Math.max(geoCheckedAt, installedGeo?.updatedAt || 0) < 23 * 3600e3) return;
   // После неудачи не перекачиваем ~100 МБ каждый час: повтор не чаще раза в 3 часа.
   if (Date.now() - geoAttemptAt < 3 * 3600e3) return;
