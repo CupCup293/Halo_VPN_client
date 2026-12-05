@@ -1182,16 +1182,26 @@ async function setSettingsNow(input) {
   if (wasConnected && enableTun && !(await canTun())) throw needAdminError();
   const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
   const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
+  let proxyAttempted = false;
+  const applyLiveProxy = async (enabled, port) => {
+    if (enabled) {
+      await waitForLocalListeners(core, [port]);
+      if (!core.running) throw new Error('Ядро остановилось при включении системного прокси');
+    }
+    proxyAttempted = true;
+    if (!enabled) return restoreOwnedSystemProxy();
+    // A Windows proxy write can fail after changing just part of the registry.
+    // Record ownership before writing so normal cleanup can retry a failed restore.
+    proxySetByUs = true;
+    await setSystemProxy(true, port);
+  };
   try {
     if (restart) await disconnectNow();
     store.data.settings = next;
     if (restart) await connectNow();
     else {
       await applyConfig();
-      if (changeProxy) {
-        await setSystemProxy(next.systemProxy, next.mixedPort);
-        proxySetByUs = next.systemProxy;
-      }
+      if (changeProxy) await applyLiveProxy(next.systemProxy, next.mixedPort);
     }
     store.save();
   } catch (error) {
@@ -1201,11 +1211,14 @@ async function setSettingsNow(input) {
         if (core.running || proxySetByUs) await disconnectNow();
         await connectNow();
       } else {
-        if (changeProxy) {
-          await setSystemProxy(before.systemProxy, before.mixedPort);
-          proxySetByUs = before.systemProxy;
+        const failures = [];
+        if (changeProxy && proxyAttempted) {
+          try { await applyLiveProxy(before.systemProxy, before.mixedPort); }
+          catch (restoreError) { failures.push(restoreError.message); }
         }
-        await applyConfig();
+        try { await applyConfig(); }
+        catch (configError) { failures.push(configError.message); }
+        if (failures.length) throw new Error(failures.join(' / '));
       }
     } catch (rollbackError) {
       broadcast();
