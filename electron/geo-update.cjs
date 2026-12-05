@@ -171,12 +171,32 @@ function updateGeo(dir, fetchImpl = fetch, options = {}) {
   }, options);
 }
 
+function manifestRequestError(response, now = Date.now()) {
+  const status = response.status;
+  const retry = response.headers?.get('retry-after')?.trim();
+  const exhausted = response.headers?.get('x-ratelimit-remaining') === '0';
+  const limited = status === 429 || status === 403 && (exhausted || Boolean(retry));
+  if (!limited) return new Error(status === 403
+    ? 'GitHub отклонил запрос манифеста геобаз (HTTP 403)'
+    : `Не удалось получить манифест геобаз (HTTP ${status})`);
+
+  const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry || '');
+  const reset = Number(response.headers?.get('x-ratelimit-reset')) * 1000;
+  const delayUntil = Math.max(now + 60_000, Number.isFinite(retryAt) ? retryAt : 0,
+    exhausted && Number.isFinite(reset) ? reset : 0);
+  return Object.assign(new Error(manifestRetryMessage(delayUntil)), { retryAt: delayUntil });
+}
+
+function manifestRetryMessage(retryAt) {
+  return `GitHub временно ограничил проверку геобаз. Повторите после ${new Date(retryAt).toLocaleString('ru-RU', { hour12: false })}.`;
+}
+
 // Trust the publisher's immutable revision on GitHub, never a checksum from the asset mirror.
 async function latestManifest(fetchImpl, current) {
   const signal = AbortSignal.timeout(12000);
   const get = async (url) => {
     const response = await fetchImpl(url, { signal, cache: 'no-store', redirect: 'error' });
-    if (!response.ok) throw new Error(`Манифест геобаз: HTTP ${response.status}`);
+    if (!response.ok) throw manifestRequestError(response);
     return response;
   };
   const { sha: version } = await (await get(`https://api.github.com/repos/${REPO}/commits/release`)).json();
@@ -216,4 +236,4 @@ function filterNameserverPolicy(policy, geosite) {
   return out;
 }
 
-module.exports = { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, validateGeo, latestManifest, GEO_MIRRORS, TARGET, MANIFEST };
+module.exports = { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, validateGeo, latestManifest, manifestRequestError, manifestRetryMessage, GEO_MIRRORS, TARGET, MANIFEST };
