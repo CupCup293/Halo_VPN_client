@@ -46,6 +46,7 @@ export function Rules() {
 
   if (!state) return null;
   const s = state.settings;
+  const geoHint = state.geo?.waitingReconnect ? 'Переподключите VPN, чтобы применить геобазы.' : 'Загрузите геобазы отдельно в настройках.';
 
   function setCategory(id: string, on: boolean) {
     run('settings:set', { categories: { [id]: on } });
@@ -82,11 +83,13 @@ export function Rules() {
           <b>Через VPN — только заблокированное в РФ</b>
           <span className="muted">Для режима «Только заблокированное»</span>
         </div>
-        <div className="chips wrap">
+        <div className="chips wrap" title={state.geo?.unavailable ? geoHint : undefined}>
           {Object.entries(state.categories).map(([id, title]) => {
             const on = !!s.categories[id];
             return (
-              <motion.button key={id} className={`chip big ${on ? 'filled' : ''}`} onClick={() => setCategory(id, !on)} whileTap={{ scale: 0.94 }} layout="position">
+              <motion.button key={id} className={`chip big ${on ? 'filled' : ''}`} disabled={state.geo?.unavailable}
+                title={state.geo?.unavailable ? geoHint : undefined} style={state.geo?.unavailable ? { opacity: 0.45 } : undefined}
+                onClick={() => setCategory(id, !on)} whileTap={state.geo?.unavailable ? undefined : { scale: 0.94 }} layout="position">
                 <AnimatePresence initial={false}>
                   {on && (
                     <motion.span initial={{ width: 0, opacity: 0 }} animate={{ width: 'auto', opacity: 1 }} exit={{ width: 0, opacity: 0 }} className="chip-check">

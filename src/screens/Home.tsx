@@ -98,6 +98,8 @@ export function Home() {
   }
 
   const okCount = services?.filter((x) => x.ok).length;
+  const geoHint = state.geo?.waitingReconnect ? 'Геобазы готовы. Переподключите VPN, чтобы применить их.' : 'Загрузите геобазы отдельно в настройках.';
+  const effectiveMode = state.geo?.basicActive ? 'global' : s.mode === 'direct' ? 'blocked' : s.mode;
 
   return (
     <div className="screen">
@@ -107,11 +109,13 @@ export function Home() {
           {s.tun ? 'TUN' : s.systemProxy ? 'Системный прокси' : `Порт ${s.mixedPort}`}
           {vpnApps ? ` · ${vpnApps} прил. через VPN` : ''}
         </span>
-        <Segmented value={s.mode === 'direct' ? 'blocked' : s.mode} options={MODES} onChange={(mode) => run('settings:set', { mode })} />
+        <Segmented value={effectiveMode} options={MODES.map((option) => state.geo?.unavailable && option.value !== 'global'
+          ? { ...option, disabled: true, title: geoHint } : option)} onChange={(mode) => run('settings:set', { mode })} />
       </header>
 
       <motion.p key={s.mode} className="mode-hint" initial={{ y: -4 }} animate={{ y: 0 }}>
-        {MODE_HINTS[s.mode] || MODE_HINTS.blocked}
+        {state.geo?.basicActive ? `Обычный VPN без геобаз: трафик Halo по умолчанию идёт через VPN, кроме заданных исключений. ${geoHint}`
+          : state.geo?.unavailable ? geoHint : MODE_HINTS[s.mode] || MODE_HINTS.blocked}
       </motion.p>
 
       <div className="home-grid">

@@ -12,6 +12,7 @@ export function Settings() {
   const s = state.settings;
   const set = (p: object) => run('settings:set', p);
   const windows = (state.platform ?? 'win32') === 'win32';
+  const geoHint = state.geo?.waitingReconnect ? 'Переподключите VPN, чтобы применить геобазы.' : 'Загрузите геобазы отдельно ниже.';
 
   return (
     <div className="screen">
@@ -48,8 +49,10 @@ export function Settings() {
                 }}
               />
             </Row>
-            <Row title="Блокировать рекламу" hint="Список category-ads-all">
-              <Toggle on={s.adblock} onChange={(adblock) => set({ adblock })} />
+            <Row title="Блокировать рекламу" hint={state.geo?.unavailable ? geoHint : 'Список category-ads-all'}>
+              <span title={state.geo?.unavailable ? geoHint : undefined}>
+                <Toggle on={s.adblock} disabled={state.geo?.unavailable && !s.adblock} onChange={(adblock) => set({ adblock })} />
+              </span>
             </Row>
           </Card>
         </div>
@@ -68,11 +71,13 @@ export function Settings() {
                 onChange={(dnsMode) => set({ dnsMode })}
               />
             </Row>
-            <Row title="DoH для заблокированных" hint="Запросы идут внутри туннеля">
+            <Row title="DoH для заблокированных" hint={state.geo?.unavailable ? geoHint : 'Запросы идут внутри туннеля'}>
               <input
                 className="field mono"
                 style={{ width: 230 }}
                 value={doh ?? s.doh}
+                disabled={state.geo?.unavailable}
+                title={state.geo?.unavailable ? geoHint : undefined}
                 onChange={(e) => setDoh(e.target.value)}
                 onBlur={() => {
                   if (doh && /^https:\/\//.test(doh)) set({ doh });
@@ -119,7 +124,7 @@ export function Settings() {
                       ? `Обновлены ${new Date(state.geo.updatedAt).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}`
                       : state.geo?.bundled
                         ? 'Встроенная база — работает без интернета'
-                        : 'Скачаются при первом подключении'
+                        : windows ? 'Геобазы можно загрузить отдельно. Обычный VPN доступен без них.' : 'Скачаются при первом подключении'
               }
             >
               <button className="btn sm" disabled={!!state.geo?.updating} onClick={() => run('geo:update')}>
