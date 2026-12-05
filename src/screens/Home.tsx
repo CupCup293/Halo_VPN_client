@@ -1,6 +1,6 @@
 // Главная: кнопка подключения, текущий узел, режимы, скорость и быстрые проверки.
 import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { IpInfo, Mode } from '../api';
 import { Card, Flag, Icon, Segmented, Sparkline, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
@@ -34,27 +34,32 @@ export function Home() {
   const [checking, setChecking] = useState(false);
   const [speed, setSpeed] = useState<number | null>(null);
   const [speedBusy, setSpeedBusy] = useState(false);
-  const [ip, setIp] = useState<{ direct: IpInfo | null; vpn: IpInfo | null } | null>(null);
-  const [ipBusy, setIpBusy] = useState(false);
+  type IpResult = { direct: IpInfo | null; vpn: IpInfo | null };
+  const ipScope = state?.connected ? JSON.stringify([state.connectedAt, state.activeProfileId, currentNode, state.settings.mode]) : null;
+  const [ipState, setIpState] = useState<{ scope: string; result?: IpResult; busy: boolean } | null>(null);
+  const ipRequest = useRef(0);
+  const ip = ipScope && ipState?.scope === ipScope ? ipState.result : undefined;
+  const ipBusy = !!(ipScope && ipState?.scope === ipScope && ipState.busy);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
 
-  // IP проверяем сразу после подключения и при смене режима.
+  // IP меняется и при переключении узла без отключения.
   useEffect(() => {
-    if (!state?.connected) return setIp(null);
+    if (!ipScope) return;
     const t = setTimeout(checkIp, 1500);
-    return () => clearTimeout(t);
+    return () => { clearTimeout(t); ipRequest.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.connected, state?.settings.mode]);
+  }, [ipScope]);
 
   async function checkIp() {
-    setIpBusy(true);
-    const r = await run<{ direct: IpInfo | null; vpn: IpInfo | null }>('check:ip');
-    if (r) setIp(r);
-    setIpBusy(false);
+    if (!ipScope) return;
+    const request = ++ipRequest.current;
+    setIpState({ scope: ipScope, busy: true });
+    const result = await run<IpResult>('check:ip');
+    if (request === ipRequest.current) setIpState({ scope: ipScope, result, busy: false });
   }
 
   if (!state) return null;
@@ -86,6 +91,7 @@ export function Home() {
 
   async function testSpeed() {
     if (!state?.connected) return toast('Подключитесь, чтобы проверить скорость');
+    setSpeed(null);
     setSpeedBusy(true);
     const r = await run<{ mbps: number }>('check:speed');
     if (r) setSpeed(r.mbps);

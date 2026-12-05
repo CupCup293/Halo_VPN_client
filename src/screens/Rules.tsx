@@ -1,6 +1,6 @@
 // Правила: категории обхода блокировок, личные исключения по сайтам, итоговые правила ядра.
 import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { halo, type UserSite } from '../api';
 import { Card, Icon } from '../components/ui';
 import { useHalo } from '../store';
@@ -35,14 +35,18 @@ export function Rules() {
   const [rules, setRules] = useState<CoreRule[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<SiteResult | null>(null);
+  const checkRevision = useRef(0);
+  const inputRevision = useRef(0);
 
   useEffect(() => {
     if (!state?.connected) return setRules(null);
+    let active = true;
     halo
       .call<{ rules: CoreRule[] }>('core:api-rules')
-      .then((r) => setRules(r.rules))
-      .catch(() => setRules(null));
-  }, [state?.connected, state?.settings, state?.appRules, state?.userSites]);
+      .then((r) => { if (active) setRules(r.rules); })
+      .catch(() => { if (active) setRules(null); });
+    return () => { active = false; };
+  }, [state?.connected, state?.connectedAt, state?.settings, state?.appRules, state?.userSites]);
 
   if (!state) return null;
   const s = state.settings;
@@ -52,21 +56,30 @@ export function Rules() {
     run('settings:set', { categories: { [id]: on } });
   }
 
-  function addSite(action: UserSite['action'], value = site) {
+  async function addSite(action: UserSite['action'], value = site) {
     const domain = cleanDomain(value);
     if (!domain || !domain.includes('.')) return;
-    const next = [...state!.userSites.filter((x) => x.domain !== domain), { domain, action }];
-    run('sites:set', next);
-    setSite('');
+    const revision = inputRevision.current;
+    if (!(await run<boolean>('sites:change', { domain, action })) || revision !== inputRevision.current) return;
+    editSite('');
+  }
+
+  function editSite(value: string) {
+    inputRevision.current++;
+    checkRevision.current++;
+    setSite(value);
+    setChecking(false);
     setResult(null);
   }
 
   async function check() {
     const domain = cleanDomain(site);
     if (!domain.includes('.')) return;
+    const revision = ++checkRevision.current;
     setChecking(true);
     setResult(null);
     const r = await run<SiteResult>('check:site', domain);
+    if (revision !== checkRevision.current) return;
     if (r) setResult(r);
     setChecking(false);
   }
@@ -108,7 +121,7 @@ export function Rules() {
         <b>Свои сайты</b>
         <div className="site-input">
           <Icon name="search" size={18} className="accent" />
-          <input value={site} onChange={(e) => setSite(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && check()} placeholder="Сайт не открывается? Введите адрес, например rutracker.org" />
+          <input value={site} onChange={(e) => editSite(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && check()} placeholder="Сайт не открывается? Введите адрес, например rutracker.org" />
           <button className="btn btn-soft sm" onClick={check} disabled={checking}>
             {checking ? <span className="spinner" /> : null} Проверить
           </button>
@@ -147,7 +160,7 @@ export function Rules() {
             {state.userSites.map((x) => (
               <motion.span key={x.domain} className={`chip ${x.action === 'vpn' ? 'blue' : ''}`} initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }} layout="position">
                 {x.domain} · {x.action === 'vpn' ? 'VPN' : 'напрямую'}
-                <button className="icon-btn" onClick={() => run('sites:set', state.userSites.filter((y) => y.domain !== x.domain))}>
+                <button className="icon-btn" onClick={() => run('sites:change', { domain: x.domain, action: null })}>
                   <Icon name="x" size={12} />
                 </button>
               </motion.span>

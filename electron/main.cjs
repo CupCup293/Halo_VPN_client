@@ -1705,6 +1705,35 @@ function registerIpc() {
     await applyConfig().catch(() => {});
     broadcast();
   });
+  handle('sites:change', ({ domain: rawDomain, action }) => serial(async () => {
+    const domain = validate.siteDomain(rawDomain);
+    if (!domain || ![null, 'vpn', 'direct'].includes(action)) throw new Error('Введите корректный адрес сайта');
+    const sites = store.data.userSites.filter((entry) => entry.domain !== domain);
+    if (action) sites.push({ domain, action });
+    const previous = store.data.userSites;
+    store.data.userSites = sites;
+    try {
+      store.save();
+    } catch (error) {
+      store.data.userSites = previous;
+      throw error;
+    }
+    try {
+      await applyConfig();
+    } catch (error) {
+      store.data.userSites = previous;
+      try {
+        store.save();
+        await applyConfig();
+      } catch (rollback) {
+        throw new Error(`${error.message}; не удалось восстановить правила: ${rollback.message}`, { cause: error });
+      }
+      throw error;
+    } finally {
+      broadcast();
+    }
+    return true;
+  }));
   handle('apps:running', async () => {
     const list = await runningProcesses();
     return Promise.all(

@@ -177,6 +177,12 @@ export function installMock() {
         case 'sites:set':
           set({ userSites: args[0] as State['userSites'] });
           return undefined as T;
+        case 'sites:change': {
+          const { domain, action } = args[0] as { domain: string; action: State['userSites'][number]['action'] | null };
+          const remaining = state.userSites.filter((entry) => entry.domain !== domain);
+          set({ userSites: action ? [...remaining, { domain, action }] : remaining });
+          return true as T;
+        }
         case 'proxies:get':
           return (state.connected ? { now: 'Авто · лучший', auto: nodes[0][0], all: Object.fromEntries(Object.entries(delays).map(([k, d]) => [k, { history: [{ delay: d }] }])) } : null) as T;
         case 'proxy:testAll':
