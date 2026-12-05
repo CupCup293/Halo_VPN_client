@@ -43,13 +43,14 @@ function siteDomain(input) {
  * Список личных сайтов: только корректные домены и действия, без дублей (последняя запись побеждает).
  * Некорректные записи отбрасываются, иначе они попали бы в правила mihomo и сломали конфиг.
  */
-function userSites(list) {
+function userSites(list, { allowBlock = false } = {}) {
   if (!Array.isArray(list)) throw new Error('Некорректный список сайтов');
+  const actions = new Set(allowBlock ? ['vpn', 'direct', 'block'] : ['vpn', 'direct']);
   const seen = new Set();
   const out = [];
   for (const item of [...list].reverse()) {
     const domain = siteDomain(item?.domain);
-    if (!domain || !['vpn', 'direct'].includes(item.action) || seen.has(domain)) continue;
+    if (!domain || !actions.has(item.action) || seen.has(domain)) continue;
     seen.add(domain);
     out.unshift({ domain, action: item.action });
   }

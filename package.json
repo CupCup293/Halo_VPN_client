@@ -14,6 +14,7 @@
     "test:geo-network": "node --test test/geo-fetch.test.cjs test/geo-basic.test.cjs",
     "test:connection-start": "node --test test/connection-proxy-lifecycle.test.cjs",
     "test:stability": "node --test test/stability.test.cjs",
+    "test:desktop-regressions": "node --test test/desktop-lifecycle-regressions.test.cjs test/server-region-filters.test.cjs test/subscription.test.cjs test/updater.test.cjs test/app-udp-routing.test.cjs",
     "dist": "npm run build && electron-builder --win",
     "build:service": "node scripts/build-service.cjs",
     "fetch:resources": "node scripts/fetch-resources.cjs --geo",

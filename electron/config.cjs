@@ -106,6 +106,12 @@ function adapterOutbound(rule) {
   return rule.adapterId ? `HALO-ADAPTER-${rule.adapterId}` : UPLINKS[rule.action];
 }
 
+function appVpnRules(processName, target = VPN) {
+  // mihomo skips a UDP rule if its outbound cannot carry UDP. Keep the
+  // explicit app policy fail-closed instead of reaching a later DIRECT rule.
+  return [`PROCESS-NAME,${processName},${target}`, `AND,((PROCESS-NAME,${processName}),(NETWORK,UDP)),REJECT`];
+}
+
 function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, adapters = [] }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const rules = [];
@@ -116,7 +122,7 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
     } else if (Object.hasOwn(UPLINKS, rule.action)) {
       rules.push(`PROCESS-NAME,${rule.process},${adapterFor(rule, uplinks, adapters)?.interfaceName ? adapterOutbound(rule) : 'REJECT'}`);
     } else if (rule.action === 'vpn' && (rule.vpnNode || rule.fallback || rule.country)) {
-      rules.push(`PROCESS-NAME,${rule.process},${rule.vpnNode ? verifiedGroup(rule.vpnNode) : VPN}`);
+      rules.push(...appVpnRules(rule.process, rule.vpnNode ? verifiedGroup(rule.vpnNode) : VPN));
     }
   }
 
@@ -126,7 +132,8 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
 
   // 2. Правила приложений.
   for (const r of appRules) {
-    if (r.action && r.action !== 'rules' && ACTION[r.action]) rules.push(`PROCESS-NAME,${r.process},${ACTION[r.action]}`);
+    if (r.action === 'vpn') rules.push(...appVpnRules(r.process));
+    else if (r.action && r.action !== 'rules' && ACTION[r.action]) rules.push(`PROCESS-NAME,${r.process},${ACTION[r.action]}`);
   }
 
   // 3. Личные исключения по сайтам.

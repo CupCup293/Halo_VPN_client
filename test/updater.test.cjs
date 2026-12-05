@@ -185,8 +185,12 @@ test('загруженные правила нормализуют кирилл�
     { domain: 'пример.рф', action: 'vpn' },
     { domain: 'xn--e1afmkfd.xn--p1ai', action: 'direct' },
     { domain: 'bad.example/path', action: 'vpn' },
+    { domain: 'блок.рф', action: 'block' },
   ] }));
   const store = new Store(dir);
-  assert.deepEqual(store.data.userSites, [{ domain: 'xn--e1afmkfd.xn--p1ai', action: 'direct' }]);
+  assert.deepEqual(store.data.userSites, [
+    { domain: 'xn--e1afmkfd.xn--p1ai', action: 'direct' },
+    { domain: validate.siteDomain('блок.рф'), action: 'block' },
+  ]);
   assert.equal(store.recovered, null);
 });
