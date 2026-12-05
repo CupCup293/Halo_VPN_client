@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
-const { startConnection } = require('./connection-start.cjs');
+const { startConnection, waitForLocalListeners } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
@@ -21,6 +21,7 @@ const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
+const { geoFetch } = require('./geo-fetch.cjs');
 const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
@@ -240,6 +241,11 @@ async function networkFetch() {
   return (url, options) => ses.fetch(url, options);
 }
 
+function geoNetworkFetch() {
+  return geoFetch((partition) => session.fromPartition(partition),
+    () => connected ? store.data.settings.mixedPort : null);
+}
+
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
 function refreshGeo({ initial = false } = {}) {
   if (geoRun) return geoRun;
@@ -255,11 +261,11 @@ function refreshGeo({ initial = false } = {}) {
         try {
           installedGeo = await installBundledGeo(geoRoot(), resource('geo'), options);
         } catch (error) {
-          installedGeo = await updateGeo(geoRoot(), await networkFetch(), options);
+          installedGeo = await updateGeo(geoRoot(), await geoNetworkFetch(), options);
           installedGeo.reason = ['Встроенный комплект повреждён', installedGeo.reason].filter(Boolean).join(' / ');
         }
       } else {
-        const fetchGeo = await networkFetch();
+        const fetchGeo = await geoNetworkFetch();
         const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
           if (current) throw error;
           return MANIFEST;
@@ -650,7 +656,11 @@ async function connectNow() {
   await refreshConflicts().catch(() => {});
   await applyConfig();
   await startConnection(core, async () => {
+    const protectedPort = appliedConfig?.listeners?.find(({ name }) => name === 'halo-kill-switch')?.port;
+    const ports = [...(s.systemProxy ? [s.mixedPort] : []), ...(protectedPort ? [protectedPort] : [])];
+    await waitForLocalListeners(core, ports);
     if (!s.systemProxy) return;
+    if (!core.running) throw new Error('Ядро остановилось при подключении');
     proxySetByUs = true;
     try {
       await setSystemProxy(true, s.mixedPort);

@@ -11,6 +11,8 @@
     "start": "electron .",
     "snap": "vite build && cross-env HALO_SNAP=.shots/electron electron .",
     "test": "node --test",
+    "test:geo-network": "node --test test/geo-fetch.test.cjs",
+    "test:connection-start": "node --test test/connection-proxy-lifecycle.test.cjs",
     "dist": "npm run build && electron-builder --win",
     "build:service": "node scripts/build-service.cjs",
     "fetch:resources": "node scripts/fetch-resources.cjs --geo",
