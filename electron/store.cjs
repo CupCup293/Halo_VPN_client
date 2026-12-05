@@ -4,6 +4,7 @@ const path = require('node:path');
 const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES, uniqueNames } = require('./config.cjs');
 const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
 const { settingsPatch, userSites } = require('./validate.cjs');
+const { restoreTrafficDays } = require('./traffic-usage.cjs');
 
 const EMPTY = {
   profiles: [], // { id, name, url, format, proxies, usage, updatedAt, supportUrl }
@@ -80,9 +81,9 @@ class Store {
       if (!(active === MERGED && this.data.profiles.length >= 2) && !this.data.profiles.some(({ id }) => id === active)) {
         this.data.activeProfileId = this.data.profiles[0]?.id || null;
       }
-      for (const key of ['temporaryRoutes', 'trafficUsage']) {
-        if (!this.data[key] || typeof this.data[key] !== 'object' || Array.isArray(this.data[key])) this.data[key] = {};
-      }
+      const temporary = this.data.temporaryRoutes;
+      if (!temporary || typeof temporary !== 'object' || Array.isArray(temporary)) this.data.temporaryRoutes = {};
+      this.data.trafficUsage = restoreTrafficDays(this.data.trafficUsage);
     } catch {
       // Файл повреждён (например, сбой питания при записи). Не затираем его молча — откладываем копию,
       // чтобы подписки можно было восстановить вручную.

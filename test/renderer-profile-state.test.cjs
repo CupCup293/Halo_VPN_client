@@ -136,3 +136,80 @@ test('a completed clipboard write displays the success message', async () => {
   await copy.props.onClick();
   assert.deepEqual(messages, ['Ссылка подписки скопирована']);
 });
+
+function importFixture({ clipboard, add }) {
+  const calls = [];
+  const messages = [];
+  const stateWrites = [];
+  let stateIndex = 0;
+  const { Profiles } = load('src/screens/Profiles.tsx', {
+    react: {
+      useState: (value) => {
+        const index = stateIndex++;
+        return [value, (next) => stateWrites.push([index, next])];
+      },
+      useRef: (current) => ({ current }),
+    },
+    'framer-motion': { motion: new Proxy({}, { get: (_obj, key) => key }) },
+    '../api': { halo: {} },
+    '../components/ui': {},
+    '../store': { useHalo: () => ({
+      state: { profiles: [], settings: { updateSubsHours: 0 } },
+      toast: (message) => messages.push(message),
+      run: async (channel, url) => {
+        calls.push([channel, url]);
+        if (channel === 'clipboard:read') return clipboard();
+        if (channel === 'profile:add') return add(url);
+      },
+    }) },
+    '../util': {},
+  });
+  const tree = Profiles();
+  function find(node, predicate) {
+    if (Array.isArray(node)) return node.map((child) => find(child, predicate)).find(Boolean);
+    if (!node?.props) return;
+    return predicate(node) ? node : find(node.props.children, predicate);
+  }
+  const input = find(tree, (el) => el.props.className === 'import-input');
+  const button = find(tree, (el) => el.props.className === 'btn btn-accent');
+  return { input, button, calls, messages, stateWrites };
+}
+
+test('a slow clipboard read on focus cannot replace a link typed after focus', async () => {
+  let deliver;
+  const { input, stateWrites } = importFixture({ clipboard: () => new Promise((resolve) => { deliver = resolve; }) });
+  const pending = input.props.onFocus();
+  input.props.onChange({ target: { value: 'https://example.test/typed' } });
+  deliver('https://example.test/clipboard');
+  await pending;
+  assert.deepEqual(stateWrites.filter(([index]) => index === 0), [[0, 'https://example.test/typed']]);
+});
+
+test('a second Enter during clipboard import does not start a second batch', async () => {
+  let deliver;
+  const { input, calls } = importFixture({ clipboard: () => new Promise((resolve) => { deliver = resolve; }), add: () => 'added' });
+  const first = input.props.onKeyDown({ key: 'Enter' });
+  const second = input.props.onKeyDown({ key: 'Enter' });
+  assert.equal(calls.filter(([channel]) => channel === 'clipboard:read').length, 1);
+  deliver('https://example.test/one');
+  await Promise.all([first, second]);
+  assert.equal(calls.filter(([channel]) => channel === 'profile:add').length, 1);
+});
+
+test('a partially completed batch leaves only the failed links to retry', async () => {
+  const failed = 'https://example.test/unavailable';
+  const { button, stateWrites } = importFixture({
+    clipboard: () => 'https://example.test/added\n' + failed,
+    add: (url) => url === failed ? undefined : 'new-id',
+  });
+  await button.props.onClick();
+  assert.deepEqual(stateWrites.filter(([index]) => index === 0), [[0, failed]]);
+});
+
+test('prefilled clipboard links retain separators in the single-line input', async () => {
+  const { input, stateWrites } = importFixture({
+    clipboard: () => 'https://example.test/one\r\nhttps://example.test/two',
+  });
+  await input.props.onFocus();
+  assert.deepEqual(stateWrites.filter(([index]) => index === 0), [[0, 'https://example.test/one https://example.test/two']]);
+});
