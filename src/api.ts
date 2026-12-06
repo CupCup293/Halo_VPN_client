@@ -170,6 +170,7 @@ export interface State {
   profiles: Profile[];
   activeProfileId: string | null;
   proxyRevision?: number;
+  rulesRevision?: number;
   /** Сервер, выбранный для активной подписки (в том числе до подключения). */
   selectedNode?: string | null;
   mainExit?: string | null;

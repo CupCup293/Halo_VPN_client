@@ -1,5 +1,7 @@
 // Загрузка и разбор подписок: Clash/Mihomo YAML, base64-список ссылок, sing-box JSON.
 const yaml = require('js-yaml');
+const { Readable, Writable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 
 const SUB_USER_AGENT = 'clash.meta';
 const MAX_BODY = 20 * 1024 * 1024;
@@ -28,24 +30,27 @@ function cleanProxies(list) {
 }
 
 /** Тело ответа, но не больше MAX_BODY — огромный ответ не должен съесть память. */
-async function readLimited(res) {
+class SubscriptionIssue extends Error {}
+
+async function readLimited(res, signal) {
   const declared = Number(res.headers.get('content-length')) || 0;
-  if (declared > MAX_BODY) throw new Error('Подписка слишком большая');
-  if (!res.body?.getReader) return res.text();
-  const reader = res.body.getReader();
+  if (declared > MAX_BODY) {
+    void res.body?.cancel().catch(() => {});
+    throw new SubscriptionIssue('Подписка слишком большая');
+  }
+  if (!res.body) return '';
   const chunks = [];
   let size = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_BODY) {
-      reader.cancel().catch(() => {});
-      throw new Error('Подписка слишком большая');
-    }
-    chunks.push(Buffer.from(value));
-  }
-  return Buffer.concat(chunks).toString('utf8');
+  // Bound both bytes and time for adapters that only honor AbortSignal until headers arrive.
+  await pipeline(Readable.fromWeb(res.body), new Writable({
+    write(chunk, _encoding, done) {
+      size += chunk.length;
+      if (size > MAX_BODY) return done(new SubscriptionIssue('Подписка слишком большая'));
+      chunks.push(chunk);
+      done();
+    },
+  }), { signal });
+  return Buffer.concat(chunks, size).toString('utf8');
 }
 
 function b64decode(s) {
@@ -413,16 +418,32 @@ function decodeTitle(v) {
 
 /** Скачивает подписку. fetchImpl — Electron session.fetch (может идти через прокси) или глобальный fetch. */
 async function fetchSubscription(url, fetchImpl = fetch) {
+  const signal = AbortSignal.timeout(20000);
   let res;
+  let text;
   try {
-    res = await fetchImpl(url.trim(), { headers: { 'User-Agent': SUB_USER_AGENT }, signal: AbortSignal.timeout(20000) });
-  } catch (e) {
-    const why = e.name === 'TimeoutError' ? 'сервер не ответил за 20 с' : e.cause?.code || e.message;
-    throw new Error(`Не удалось загрузить подписку (${why}). Если сайт заблокирован, включите «Обновлять через VPN».`);
+    res = await fetchImpl(url.trim(), { headers: { 'User-Agent': SUB_USER_AGENT }, signal });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      throw new SubscriptionIssue(`Сервер подписки ответил ${res.status}`);
+    }
+    text = await readLimited(res, signal);
+  } catch (error) {
+    if (error instanceof SubscriptionIssue) throw error;
+    const candidate = error?.cause?.code || error?.code;
+    const code = typeof candidate === 'string' && /^(?:E[A-Z0-9_]{2,40}|UND_ERR_[A-Z0-9_]+)$/.test(candidate)
+      ? candidate : /net::(ERR_[A-Z0-9_]{1,35})\b/.exec(String(error?.message ?? ''))?.[1];
+    // Exception strings from fetch can contain the subscription URL and tokens.
+    const why = signal.aborted || error?.name === 'TimeoutError' ? 'сервер не ответил за 20 с' : code || 'ошибка сети';
+    throw new Error(`Не удалось загрузить подписку (${why}). Если сайт недоступен напрямую, включите «Обновлять через VPN».`);
   }
-  if (!res.ok) throw new Error(`Сервер подписки ответил ${res.status}`);
-  const text = await readLimited(res);
-  const { proxies, format } = parseSubscription(text);
+  let parsed;
+  try { parsed = parseSubscription(text); }
+  catch {
+    // YAML parser errors quote source lines, which may contain provider credentials.
+    throw new Error('Halo не смог разобрать содержимое подписки. Проверьте формат у провайдера.');
+  }
+  const { proxies, format } = parsed;
   if (!proxies.length) throw new Error('В подписке не найдено ни одного сервера');
   const interval = Number(res.headers.get('profile-update-interval')) || 0;
   return {

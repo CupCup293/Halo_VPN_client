@@ -8,9 +8,14 @@ const exec = promisify(execFile);
 const CHANNELS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET', vpn: 'VPN' };
 
 function connectionProcess({ metadata, rule, rulePayload }) {
-  const name = metadata?.process || metadata?.processPath || (rule === 'ProcessName' ? rulePayload : '');
-  const process = path.win32.basename(name || '').toLowerCase();
-  return /^[^,()\\/\r\n]+\.exe$/.test(process) ? process : null;
+  // Some controllers send a display name plus a separate executable path.
+  // An unrecognized display name must not hide a usable process path.
+  for (const candidate of [metadata?.process, metadata?.processPath, rule === 'ProcessName' ? rulePayload : '']) {
+    if (typeof candidate !== 'string') continue;
+    const process = path.win32.basename(candidate.trim()).toLowerCase();
+    if (/^[^,()\\/\r\n]+\.exe$/.test(process)) return process;
+  }
+  return null;
 }
 
 function observedRoute(connection, config, observedAt = Date.now()) {
