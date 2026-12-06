@@ -192,6 +192,9 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 /* ---------- Серверы ---------- */
 .node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
 .node { min-width: 0; display: flex; align-items: center; gap: 13px; padding: 12px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); text-align: left; transition: border-color 0.2s, background 0.2s; }
+.node-select { display: flex; align-items: center; gap: 13px; min-width: 0; text-align: left; }
+.node-select .col { min-width: 0; }
+.node-select:focus-visible, .delay-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .node:hover { border-color: #3a3d47; }
 .node.active { background: var(--accent-deep); border: 2px solid var(--accent); padding: 11px 15px; }
 

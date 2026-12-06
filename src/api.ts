@@ -164,6 +164,7 @@ export interface GeoDiagnostic {
 export interface State {
   profiles: Profile[];
   activeProfileId: string | null;
+  proxyRevision?: number;
   /** Сервер, выбранный для активной подписки (в том числе до подключения). */
   selectedNode?: string | null;
   mainExit?: string | null;
@@ -244,7 +245,7 @@ interface HaloBridge {
   onTraffic(cb: (t: Traffic) => void): () => void;
   onError(cb: (e: { message: string; code?: string }) => void): () => void;
   onLog(cb: (l: { t: number; line: string }) => void): () => void;
-  onDelay(cb: (d: { name: string; delay: number; profileId: string; connectedAt: number }) => void): () => void;
+  onDelay(cb: (d: { name: string; delay: number; profileId: string; connectedAt: number; proxyRevision?: number }) => void): () => void;
   onUpdate?(cb: (u: UpdateState) => void): () => void;
 }
 

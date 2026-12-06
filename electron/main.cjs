@@ -73,6 +73,8 @@ let currentNode = null;
 let uplinks = {};
 let adapters = [];
 let appliedConfig;
+let proxyRevision = 0;
+let appliedProxySignature = null;
 let probePorts = {};
 let exitPorts = [];
 let exitCatalog = null;
@@ -114,6 +116,7 @@ function publicState() {
       nodes: proxies.map((x) => ({ name: x.name, type: x.type, server: x.server, network: x.network, reality: !!x['reality-opts'], sourceProfile: x.sourceProfile })),
     })),
     activeProfileId: d.activeProfileId,
+    proxyRevision,
     selectedNode: selectedNodeFor(store.activeProfile),
     mainExit: currentNode,
     settings: d.settings,
@@ -447,6 +450,11 @@ function applyConfig() {
     const next = currentConfig();
     core.writeConfig(toYaml(next));
     if (core.running) await core.reload();
+    const proxySignature = JSON.stringify(next.proxies);
+    if (proxySignature !== appliedProxySignature) {
+      appliedProxySignature = proxySignature;
+      proxyRevision++;
+    }
     appliedConfig = next;
     if (core.running) currentNode = await getVpnExit().catch(() => null);
   });
@@ -868,12 +876,20 @@ async function updateProfile(id) {
   return run.promise;
 }
 
+let autoProfilesRun = null;
 async function autoUpdateProfiles() {
-  const hours = store.data.settings.updateSubsHours;
-  if (!hours) return; // автообновление выключено (0)
-  for (const p of store.data.profiles) {
-    if (Date.now() - (p.updatedAt || 0) > hours * 3600e3) await updateProfile(p.id).catch(() => {});
-  }
+  if (autoProfilesRun) return autoProfilesRun;
+  autoProfilesRun = (async () => {
+    for (const { id } of [...store.data.profiles]) {
+      const hours = store.data.settings.updateSubsHours;
+      if (quitting || !hours) break;
+      const profile = store.data.profiles.find((p) => p.id === id);
+      if (profile && Date.now() - (profile.updatedAt || 0) >= hours * 3600e3) {
+        await updateProfile(id).catch(() => {});
+      }
+    }
+  })().finally(() => { autoProfilesRun = null; });
+  return autoProfilesRun;
 }
 
 /** Обновляет все подписки; одна недоступная не мешает обновить остальные. */
@@ -1364,9 +1380,11 @@ function testAllDelays() {
   if (!connected || !core.running) throw new Error('Подключитесь, чтобы проверить задержку');
   const profileId = store.data.activeProfileId;
   const session = connectedAt;
-  const current = () => core.running && connected && connectedAt === session && store.data.activeProfileId === profileId;
-  if (delayRun?.profileId === profileId && delayRun.session === session) return delayRun.promise;
-  const run = { profileId, session };
+  const revision = proxyRevision;
+  const current = () => core.running && connected && connectedAt === session &&
+    store.data.activeProfileId === profileId && proxyRevision === revision;
+  if (delayRun?.profileId === profileId && delayRun.session === session && delayRun.revision === revision) return delayRun.promise;
+  const run = { profileId, session, revision };
   run.promise = (async () => {
     const names = (store.activeProfile?.proxies || []).map((p) => p.name);
     const result = Object.create(null);
@@ -1377,7 +1395,7 @@ function testAllDelays() {
         const delay = await nodeDelay(name);
         if (!current()) return;
         result[name] = delay;
-        send('delay', { name, delay, profileId, connectedAt: session });
+        send('delay', { name, delay, profileId, connectedAt: session, proxyRevision: revision });
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELAY_PARALLEL, names.length) }, worker));
@@ -1453,22 +1471,21 @@ function scanSubscriptions() {
   const selected = store.activeProfile.proxies;
   const nodes = selected.filter((proxy) => checked.has(proxy.sourceProfile));
   const session = connectedAt;
-  const snapshot = JSON.stringify(selected.map(({ name, server, port }) => [name, server, port]));
+  const revision = proxyRevision;
+  const current = () => core.running && connected && connectedAt === session &&
+    store.data.activeProfileId === MERGED && proxyRevision === revision;
   subscriptionScan = (async () => {
     let next = 0;
     const delays = Object.create(null);
     const worker = async () => {
-      while (core.running && connectedAt === session && store.data.activeProfileId === MERGED && next < nodes.length) {
+      while (current() && next < nodes.length) {
         const { name } = nodes[next++];
         delays[name] = await nodeDelay(name);
-        if (core.running && connected && connectedAt === session && store.data.activeProfileId === MERGED) {
-          send('delay', { name, delay: delays[name], profileId: MERGED, connectedAt: session });
-        }
+        if (current()) send('delay', { name, delay: delays[name], profileId: MERGED, connectedAt: session, proxyRevision: revision });
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELAY_PARALLEL, nodes.length) }, worker));
-    if (!core.running || connectedAt !== session || store.data.activeProfileId !== MERGED ||
-      snapshot !== JSON.stringify(store.activeProfile?.proxies.map(({ name, server, port }) => [name, server, port]))) return;
+    if (!current()) return;
     const ranked = rankSubscriptions(profiles, nodes, delays);
     subscriptionScores = { ...subscriptionScores, ...Object.fromEntries(ranked.map((score) => [score.id, { ...score, checkedAt: Date.now() }])) };
     const before = preferredSubscription;
@@ -1820,8 +1837,9 @@ function registerIpc() {
     if (!core.running) return null;
     const profileId = store.data.activeProfileId;
     const session = connectedAt;
+    const revision = proxyRevision;
     const { proxies } = await core.api('GET', '/proxies');
-    if (!connected || connectedAt !== session || store.data.activeProfileId !== profileId) return null;
+    if (!connected || connectedAt !== session || store.data.activeProfileId !== profileId || proxyRevision !== revision) return null;
     const previous = currentNode;
     currentNode = mainSelection(proxies);
     if (previous !== currentNode) broadcast();
@@ -1831,12 +1849,13 @@ function registerIpc() {
   handle('proxy:select', (name) => selectNode(String(name)));
   handle('proxy:testAll', testAllDelays);
   handle('proxy:test', async (name) => {
-    if (!core.running) throw new Error('Подключитесь, чтобы проверить задержку');
-    try {
-      return await nodeDelay(name);
-    } catch {
-      return 0;
-    }
+    if (!connected || !core.running) throw new Error('Подключитесь, чтобы проверить задержку');
+    const session = connectedAt;
+    const profileId = store.data.activeProfileId;
+    const revision = proxyRevision;
+    const delay = await nodeDelay(name);
+    return connected && core.running && connectedAt === session && store.data.activeProfileId === profileId &&
+      proxyRevision === revision ? delay : null;
   });
   handle('check:ip', checkIp);
   handle('check:site', checkSite);
