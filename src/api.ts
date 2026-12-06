@@ -135,7 +135,7 @@ export interface RoutingState {
 
 export interface UserSite {
   domain: string;
-  action: 'vpn' | 'direct';
+  action: 'vpn' | 'direct' | 'block';
 }
 
 export interface Conflict {

@@ -1,6 +1,7 @@
 // Главный процесс Halo: окно, трей, подписки, ядро mihomo и связь с интерфейсом.
 const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, Notification, clipboard } = require('electron');
 const path = require('node:path');
+const { isIP } = require('node:net');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
@@ -904,8 +905,16 @@ async function timedFetch(ses, url, timeout = 6000) {
   const timer = setTimeout(() => ctrl.abort(), timeout);
   const t0 = Date.now();
   try {
-    const res = await ses.fetch(url, { method: 'HEAD', signal: ctrl.signal, cache: 'no-store' });
-    return { ok: res.status < 500, ms: Date.now() - t0 };
+    const opts = { signal: ctrl.signal, cache: 'no-store' };
+    let res = await ses.fetch(url, { ...opts, method: 'HEAD' });
+    const closeBody = (reply) => { void reply.body?.cancel().catch(() => {}); };
+    if (res.status === 405 || res.status === 501) {
+      closeBody(res);
+      res = await ses.fetch(url, { ...opts, method: 'GET' });
+    }
+    const result = { ok: res.ok, status: res.status, ms: Date.now() - t0 };
+    closeBody(res);
+    return result;
   } catch {
     return { ok: false, ms: null };
   } finally {
@@ -923,7 +932,11 @@ async function checkServices() {
     for (const r of results) {
       const host = new URL(r.url).hostname;
       const c = connections.find((x) => x.metadata?.host === host);
-      if (c) r.route = c.chains?.includes('DIRECT') ? 'direct' : 'vpn';
+      const observation = c && observedRoute(c, appliedConfig);
+      if (observation?.kind === 'adapter') r.route = 'direct';
+      else if (observation?.kind === 'vpn' || observation?.kind === 'direct' || observation?.kind === 'block') {
+        r.route = observation.kind;
+      }
     }
   } catch {
     /* не важно */
@@ -955,7 +968,9 @@ async function probe() {
 async function ipInfo(ses, url, map) {
   try {
     const res = await ses.fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
-    return map(await res.json());
+    if (!res.ok) return null;
+    const info = map(await res.json());
+    return typeof info.ip === 'string' && isIP(info.ip) ? info : null;
   } catch {
     return null;
   }
@@ -979,18 +994,25 @@ async function checkSite(input) {
   const ses = await probe();
   const r = await timedFetch(ses, `https://${host}/`, 8000);
   let match = null;
-  for (let i = 0; i < 5 && !match; i++) {
-    const { connections = [] } = (await core.api('GET', '/connections')) || {};
-    match = connections.find((c) => c.metadata?.host === host) || connections.find((c) => c.metadata?.host?.endsWith(`.${host}`));
-    if (!match) await new Promise((res) => setTimeout(res, 300));
+  try {
+    for (let i = 0; i < 5 && !match && core.running; i++) {
+      const { connections = [] } = (await core.api('GET', '/connections')) || {};
+      match = connections.find((c) => c.metadata?.host === host) || connections.find((c) => c.metadata?.host?.endsWith(`.${host}`));
+      if (!match && i < 4) await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  } catch {
+    // The HTTP result is still useful if the local core did not supply a route.
   }
+  const observed = match && observedRoute(match, appliedConfig);
+  const route = observed?.kind === 'adapter' ? 'direct' : observed?.kind === 'unknown' ? null : observed?.kind || null;
   return {
     host,
     ok: r.ok,
+    status: r.status,
     ms: r.ms,
     rule: match ? `${match.rule}${match.rulePayload ? ' ' + match.rulePayload : ''}` : null,
-    route: match ? (match.chains.includes('DIRECT') ? 'direct' : match.chains.includes('REJECT') ? 'block' : 'vpn') : null,
-    node: match && !match.chains.includes('DIRECT') ? match.chains[0] : null,
+    route,
+    node: route === 'vpn' ? observed.outbound : null,
   };
 }
 

@@ -23,7 +23,8 @@ interface ServiceResult {
   name: string;
   ok: boolean;
   ms: number | null;
-  route?: 'vpn' | 'direct';
+  route?: 'vpn' | 'direct' | 'block';
+  status?: number;
 }
 
 export function Home() {
@@ -225,7 +226,7 @@ export function Home() {
                   <span className={`dot ${x.ok === undefined ? '' : x.ok ? (x.route === 'direct' ? 'white' : 'blue') : 'orange'}`} />
                   <span className="grow">{x.name}</span>
                   <span className={`mono ${x.ok === false ? 'orange' : 'muted'}`}>
-                    {x.ok === undefined ? '—' : !x.ok ? 'нет доступа' : x.route === 'direct' ? 'напрямую' : `${x.ms} мс`}
+                    {x.ok === undefined ? '—' : !x.ok ? (x.route === 'block' ? 'заблокирован' : x.status ? `HTTP ${x.status}` : 'нет доступа') : x.route === 'direct' ? 'напрямую' : `${x.ms} мс`}
                   </span>
                 </motion.div>
               ))}
