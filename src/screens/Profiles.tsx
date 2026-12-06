@@ -13,11 +13,16 @@ export function Profiles() {
   const importPending = useRef(false);
   const inputRevision = useRef(0);
   const [updating, setUpdating] = useState<string | null>(null);
+  const refreshPending = useRef(false);
+  const renamePending = useRef(false);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
 
-  function saveName() {
-    if (renaming?.name.trim()) run('profile:rename', renaming.id, renaming.name);
-    setRenaming(null);
+  async function saveName() {
+    if (renamePending.current || !renaming?.name.trim()) return;
+    renamePending.current = true;
+    try {
+      if (await run<boolean>('profile:rename', renaming.id, renaming.name)) setRenaming(null);
+    } finally { renamePending.current = false; }
   }
 
   if (!state) return null;
@@ -58,15 +63,16 @@ export function Profiles() {
   }
 
   async function update(id: string) {
+    if (refreshPending.current) return;
+    refreshPending.current = true;
     setUpdating(id);
-    await run('profile:update', id);
-    setUpdating(null);
-  }
-
-  async function updateAll() {
-    setUpdating('all');
-    await run('profile:updateAll');
-    setUpdating(null);
+    try {
+      if (id === 'all') await run('profile:updateAll');
+      else await run('profile:update', id);
+    } finally {
+      refreshPending.current = false;
+      setUpdating(null);
+    }
   }
 
   return (
@@ -75,7 +81,7 @@ export function Profiles() {
         <h1>Подписки</h1>
         <span className="spacer" />
         {state.profiles.length > 0 && (
-          <button className="btn" onClick={updateAll} disabled={!!updating}>
+          <button className="btn" onClick={() => update('all')} disabled={!!updating}>
             {updating === 'all' ? <span className="spinner" /> : <Icon name="refresh" size={15} />} Обновить все
           </button>
         )}
@@ -173,6 +179,7 @@ function ProfileCard({
   const days = p.usage?.expire ? Math.ceil((p.usage.expire - Date.now()) / 864e5) : null;
   // Срок «через 100 лет» у некоторых провайдеров означает бессрочную подписку.
   const forever = days === null || days > 3650;
+  const isExpired = !!p.usage?.expire && p.usage.expire <= Date.now();
 
   const countries = new Map<string, number>();
   for (const n of p.nodes) {
@@ -211,8 +218,12 @@ function ProfileCard({
               value={renaming.name}
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => setRenaming({ id: p.id, name: e.target.value })}
-              onBlur={saveName}
-              onKeyDown={(e) => (e.key === 'Enter' ? saveName() : e.key === 'Escape' && setRenaming(null))}
+              onBlur={() => renaming.name.trim() ? void saveName() : setRenaming(null)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent?.isComposing) return;
+                if (e.key === 'Enter') { e.preventDefault(); void saveName(); }
+                else if (e.key === 'Escape') { e.preventDefault(); setRenaming(null); }
+              }}
             />
           ) : (
             <b
@@ -250,12 +261,12 @@ function ProfileCard({
       </div>
 
       <div className="col">
-        <div className={`bar ${total ? '' : 'striped'}`}>
-          {total > 0 && <motion.div className={`bar-fill ${pct > 90 ? 'warn' : ''}`} initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.9, ease: 'easeOut' }} />}
+        <div className={`bar ${hasUsage && total ? '' : 'striped'}`}>
+          {hasUsage && total > 0 && <motion.div className={`bar-fill ${pct > 90 ? 'warn' : ''}`} initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.9, ease: 'easeOut' }} />}
         </div>
         <div className="row-between sm-text muted">
           <span>{!hasUsage ? (p.usageIncomplete ? 'Не все подписки передают данные о трафике' : 'Нет данных о трафике') : total ? `Использовано ${formatBytes(used)} из ${formatBytes(total)}` : 'Трафик без ограничений'}</span>
-          <span>{!hasUsage ? 'Срок неизвестен' : forever ? 'Без срока' : `До ${formatDate(p.usage!.expire)}`}</span>
+          <span>{!hasUsage ? 'Срок неизвестен' : forever ? 'Без срока' : isExpired ? 'Срок истёк' : `До ${formatDate(p.usage!.expire)}`}</span>
         </div>
       </div>
 

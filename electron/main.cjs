@@ -79,6 +79,7 @@ let uplinks = {};
 let adapters = [];
 let appliedConfig;
 let proxyRevision = 0;
+let rulesRevision = 0;
 let proxySelectionRevision = 0;
 let changingProxySelection = false;
 const readProxySnapshot = createProxyReader(() => {
@@ -149,6 +150,7 @@ function publicState() {
     })),
     activeProfileId: d.activeProfileId,
     proxyRevision,
+    rulesRevision,
     selectedNode: selectedNodeFor(store.activeProfile),
     mainExit: currentNode,
     settings: d.settings,
@@ -226,6 +228,7 @@ async function selectNodeNow(name) {
   }
   broadcast();
   if (core.running && name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
+  return true;
 }
 
 function broadcast() {
@@ -491,6 +494,10 @@ function applyConfig() {
       appliedProxySignature = proxySignature;
       proxyRevision++;
     }
+    const previousRules = appliedConfig?.rules || [];
+    if (previousRules.length !== next.rules.length || next.rules.some((rule, index) => previousRules[index] !== rule)) {
+      rulesRevision++;
+    }
     appliedConfig = next;
     if (core.running) currentNode = await getVpnExit().catch(() => null);
   });
@@ -538,17 +545,34 @@ async function sampleConnections(request) {
   if (!result || !Object.hasOwn(result, 'connections') || (result.connections !== null && !Array.isArray(result.connections))) {
     throw new Error('Ядро не вернуло список соединений');
   }
-  const connections = result.connections || [];
-  if (connections.some((connection) => typeof connection?.id !== 'string' || !connection.id)) {
-    throw new Error('Ядро вернуло неполный список соединений');
-  }
+  const rawRows = result.connections || [];
   const seen = new Map();
-  for (const connection of connections) {
+  const connections = [];
+  const text = (value) => typeof value === 'string' ? value : '';
+  for (const raw of rawRows) {
+    if (typeof raw?.id !== 'string' || !raw.id || seen.has(raw.id)) {
+      throw new Error('Ядро вернуло неполный список соединений');
+    }
+    const metadata = raw.metadata;
+    const connection = { ...raw, start: text(raw.start), rule: text(raw.rule), rulePayload: text(raw.rulePayload),
+      metadata: {
+        host: text(metadata?.host), destinationIP: text(metadata?.destinationIP),
+        destinationPort: text(metadata?.destinationPort), process: text(metadata?.process),
+        processPath: text(metadata?.processPath), network: text(metadata?.network),
+      },
+      chains: Array.isArray(raw.chains) ? raw.chains.filter((chain) => typeof chain === 'string') : [],
+    };
     const process = connectionProcess(connection);
-    const observation = activeObservations.get(connection.id) || observedRoute(connection, appliedConfig);
+    const previous = activeObservations.get(connection.id);
+    // After an ID is reused, don't attach the preceding connection's rule or route.
+    const observation = previous && previous.start === connection.start ? previous : observedRoute(connection, appliedConfig);
     connection.observation = observation;
     connection.process = process;
     seen.set(connection.id, observation);
+    connections.push(connection);
+  }
+  // Nothing above changes saved observations until the whole sample has been validated.
+  for (const { process, observation } of connections) {
     if (!process) continue;
     const previous = appObservations.get(process);
     const start = Date.parse(observation.start) || observation.observedAt;
@@ -889,7 +913,7 @@ async function subFetch(url) {
 
 async function addProfile(input, name) {
   const url = validate.subscriptionUrl(input);
-  if (!url) throw new Error('Введите ссылку на подписку, которая начинается с https://');
+  if (!url) throw new Error('Введите ссылку на подписку, которая начинается с http:// или https://');
   if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
   const data = await subFetch(url);
   if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
@@ -1500,7 +1524,7 @@ async function autoConnect() {
 async function nodeDelay(name) {
   try {
     const r = await core.api('GET', `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(TEST_URL)}&timeout=${DELAY_TIMEOUT}`);
-    return r?.delay || 0;
+    return Number.isFinite(r?.delay) && r.delay > 0 ? r.delay : 0;
   } catch {
     return 0;
   }
@@ -2044,9 +2068,14 @@ function registerIpc() {
     const session = connectedAt;
     const profileId = store.data.activeProfileId;
     const revision = proxyRevision;
+    if (typeof name !== 'string' || !store.activeProfile?.proxies.some((proxy) => proxy.name === name)) {
+      throw new Error('Этот сервер больше не входит в активную подписку');
+    }
     const delay = await nodeDelay(name);
-    return connected && core.running && connectedAt === session && store.data.activeProfileId === profileId &&
-      proxyRevision === revision ? delay : null;
+    if (!connected || !core.running || connectedAt !== session || store.data.activeProfileId !== profileId ||
+        proxyRevision !== revision) return null;
+    send('delay', { name, delay, profileId, connectedAt: session, proxyRevision: revision, checkedAt: Date.now() });
+    return delay;
   });
   handle('check:ip', checkIp);
   handle('check:site', checkSite);
@@ -2060,7 +2089,7 @@ function registerIpc() {
     if (!profile) throw new Error('Подписка не найдена');
     const next = String(name ?? '').trim().slice(0, 60);
     if (!next) throw new Error('Введите имя подписки');
-    if (profile.name === next) return;
+    if (profile.name === next) return true;
     const previous = profile.name;
     profile.name = next;
     try {
@@ -2070,6 +2099,7 @@ function registerIpc() {
       throw new Error(`Не удалось переименовать подписку: ${error.message}`, { cause: error });
     }
     broadcast();
+    return true;
   }));
   handle('connections:get', readConnections);
   handle('connections:close', (session, id) => serial(() => closeConnection(session, id)));
@@ -2134,6 +2164,7 @@ function createUpdater() {
     getFetch: networkFetch,
     canInstall: app.isPackaged && process.platform === 'win32',
     offline: bundledGeo(),
+    officialAssets: true,
   });
   let lastStatus = updater.state.status;
   updater.on('state', (state) => {

@@ -131,7 +131,7 @@ export function installMock() {
             selectedNode: args[0] as string,
             mainExit: state.connected ? (args[0] === 'Авто · лучший' ? nodes[0][0] : args[0] as string) : null,
           });
-          return undefined as T;
+          return true as T;
         case 'update:check':
           await new Promise((r) => setTimeout(r, 600));
           set({ update: { ...state.update!, status: 'available', checkedAt: Date.now() } });
