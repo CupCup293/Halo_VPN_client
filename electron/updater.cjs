@@ -1,17 +1,19 @@
 // Обновление Halo: проверка релизов на GitHub, загрузка установщика со сверкой SHA-256 и запуск тихой установки.
-// Релизы публикует .github/workflows/windows-release.yml: Halo-Setup-<версия>.exe и Halo-Setup-<версия>.exe.sha256.
+// Релизы публикует .github/workflows/release.yml: Halo-Setup-<версия>.exe и Halo-Setup-<версия>.exe.sha256.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { once } = require('node:events');
-const { Readable, Transform } = require('node:stream');
+const { Readable, Transform, Writable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 const CHECK_TIMEOUT = 15000;
 const DOWNLOAD_TIMEOUT = 15 * 60 * 1000;
 const MAX_INSTALLER = 500 * 1024 * 1024;
+const MAX_RELEASE_METADATA = 2 * 1024 * 1024;
+const MAX_CHECKSUM_METADATA = 8192;
 
 class UpdateIssue extends Error {
   constructor(code, message, httpStatus) {
@@ -23,6 +25,25 @@ class UpdateIssue extends Error {
 
 function cancelBody(response) {
   response.body?.cancel().catch(() => {});
+}
+
+async function readMetadata(response, limit, signal, issue) {
+  if (!response.body || Number(response.headers.get('content-length')) > limit) {
+    cancelBody(response);
+    throw issue;
+  }
+  const chunks = [];
+  let bytes = 0;
+  // Some adapters don't enforce the fetch deadline after the response headers arrive.
+  await pipeline(Readable.fromWeb(response.body), new Writable({
+    write(chunk, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > limit) return done(issue);
+      chunks.push(chunk);
+      done();
+    },
+  }), { signal });
+  return Buffer.concat(chunks, bytes).toString('utf8');
 }
 
 function httpIssue(response) {
@@ -214,7 +235,11 @@ class Updater extends EventEmitter {
           cache: 'no-store',
         });
         if (res.ok) {
-          info = releaseInfo(await res.json(), { offline: this.offline });
+          const issue = new UpdateIssue('INVALID_RELEASE', 'GitHub вернул некорректные сведения о релизе.');
+          const text = await readMetadata(res, MAX_RELEASE_METADATA, signal, issue);
+          let payload;
+          try { payload = JSON.parse(text); } catch { throw issue; }
+          info = releaseInfo(payload, { offline: this.offline });
         } else {
           const problem = httpIssue(res);
           // Only a confirmed exhausted REST quota. A rejection or a Retry-After still stops the check.
@@ -263,8 +288,9 @@ class Updater extends EventEmitter {
       const doFetch = await this.getFetch();
       const sumRes = await doFetch(release.checksumUrl, { signal, cache: 'no-store' });
       if (!sumRes.ok) throw httpIssue(sumRes);
-      const expected = parseSha256(await sumRes.text());
-      if (!expected) throw new UpdateIssue('INVALID_CHECKSUM', 'файл контрольной суммы повреждён');
+      const invalid = new UpdateIssue('INVALID_CHECKSUM', 'файл контрольной суммы повреждён');
+      const expected = parseSha256(await readMetadata(sumRes, MAX_CHECKSUM_METADATA, signal, invalid));
+      if (!expected) throw invalid;
       phase = 'file';
       signal = undefined;
 
@@ -344,15 +370,34 @@ class Updater extends EventEmitter {
     }
   }
 
-  /** Удаляет старые установщики, кроме того, что готов к установке. */
+  /** Keep a bounded cache; a new download still fetches and verifies the official SHA-256. */
   cleanup() {
-    try {
-      for (const name of fs.readdirSync(this.downloadDir)) {
-        const file = path.join(this.downloadDir, name);
-        if (file !== this.file && /^Halo-Setup-.*\.exe(\.part)?$/.test(name)) fs.rmSync(file, { force: true });
+    // Cleanup is run on startup, never while a partial download is being written.
+    let entries;
+    try { entries = fs.readdirSync(this.downloadDir, { withFileTypes: true }); }
+    catch { return; }
+    const newest = new Map();
+    const remove = (file) => { try { fs.rmSync(file, { force: true }); } catch { /* retry on next startup */ } };
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^Halo-Setup-.*\.exe(\.part)?$/.test(entry.name)) continue;
+      const file = path.join(this.downloadDir, entry.name);
+      if (file === this.file) continue;
+      const match = /^Halo-Setup-(\d+\.\d+\.\d+)(-Offline)?\.exe$/.exec(entry.name);
+      let stat;
+      try { stat = fs.lstatSync(file); } catch { continue; }
+      if (!match || !stat.isFile() || !(compareVersions(match[1], this.state.current) > 0) ||
+          stat.size <= 0 || stat.size > MAX_INSTALLER) {
+        remove(file);
+        continue;
       }
-    } catch {
-      /* папки ещё нет */
+      const edition = match[2] || '';
+      const older = newest.get(edition);
+      if (!older || compareVersions(match[1], older.version) > 0) {
+        if (older) remove(older.file);
+        newest.set(edition, { file, version: match[1] });
+      } else {
+        remove(file);
+      }
     }
   }
 }

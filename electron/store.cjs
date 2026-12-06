@@ -1,6 +1,7 @@
 // Простое JSON-хранилище состояния в папке userData.
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { DEFAULT_SETTINGS, DEFAULT_CATEGORIES, uniqueNames } = require('./config.cjs');
 const { MERGED, mergedSubscription } = require('./subscription-pool.cjs');
 const { settingsPatch, userSites } = require('./validate.cjs');
@@ -52,8 +53,11 @@ class Store {
     let text;
     try {
       text = fs.readFileSync(this.file, 'utf8');
-    } catch {
-      return; // первый запуск
+    } catch (error) {
+      // Only a missing file is a first launch. Permissions and transient I/O errors
+      // must not let an empty profile overwrite existing settings on the next save.
+      if (error.code === 'ENOENT') return;
+      throw new Error(`Не удалось прочитать настройки Halo (${error.code || error.message}). Файл не изменён.`, { cause: error });
     }
     try {
       const saved = JSON.parse(text);
@@ -84,15 +88,16 @@ class Store {
       const temporary = this.data.temporaryRoutes;
       if (!temporary || typeof temporary !== 'object' || Array.isArray(temporary)) this.data.temporaryRoutes = {};
       this.data.trafficUsage = restoreTrafficDays(this.data.trafficUsage);
-    } catch {
-      // Файл повреждён (например, сбой питания при записи). Не затираем его молча — откладываем копию,
-      // чтобы подписки можно было восстановить вручную.
-      this.recovered = `${this.file}.broken-${Date.now()}`;
+    } catch (parseError) {
+      // Preserve the original before allowing any operation on the replacement defaults.
+      const backup = `${this.file}.broken-${Date.now()}-${randomUUID()}`;
       try {
-        fs.copyFileSync(this.file, this.recovered);
-      } catch {
-        this.recovered = null;
+        fs.copyFileSync(this.file, backup, fs.constants.COPYFILE_EXCL);
+      } catch (backupError) {
+        throw new Error(`Настройки Halo повреждены. Не удалось сохранить резервную копию (${backupError.code || backupError.message}); исходный файл оставлен на месте.`,
+          { cause: new AggregateError([parseError, backupError]) });
       }
+      this.recovered = backup;
       this.data = structuredClone(EMPTY);
     }
   }

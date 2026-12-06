@@ -734,7 +734,18 @@ async function connectNow() {
     } catch (error) {
       throw new Error(`Не удалось включить системный прокси: ${error.message}`);
     }
-  }, () => applySelectedNode().catch(() => {}), () => {
+  }, async () => {
+    const selected = selectedNodeFor(store.activeProfile);
+    if (!selected || selected === AUTO) {
+      // The core already starts with its automatic group; refreshing its choice is best effort.
+      await applySelectedNode().catch(() => {});
+      return;
+    }
+    try { await applySelectedNode(); }
+    catch (error) {
+      throw new Error(`Не удалось подключиться через выбранный сервер «${selected}»: ${error.message}`, { cause: error });
+    }
+  }, () => {
     connected = true;
     connectedAt = Date.now();
   }, () => shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); }));
@@ -811,12 +822,33 @@ async function addProfile(input, name) {
     supportUrl: data.supportUrl,
     updatedAt: Date.now(),
   };
-  store.data.profiles.push(profile);
-  if (!store.data.activeProfileId) store.data.activeProfileId = profile.id;
-  store.save();
-  if (store.data.activeProfileId === profile.id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
-  broadcast();
-  return profile.id;
+  return serial(async () => {
+    if (quitting) throw new Error('Halo завершает работу');
+    if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
+    const before = store.data.activeProfileId;
+    store.data.profiles.push(profile);
+    if (!before) store.data.activeProfileId = profile.id;
+    const needsConfig = store.data.activeProfileId === profile.id || before === MERGED;
+    try {
+      if (needsConfig) await applyConfig();
+      store.save();
+    } catch (error) {
+      store.data.profiles = store.data.profiles.filter((item) => item.id !== profile.id);
+      store.data.activeProfileId = before;
+      const failures = [];
+      if (needsConfig) {
+        try { await applyConfig(); }
+        catch (restoreError) { failures.push(restoreError.message); }
+      }
+      try { store.save(); }
+      catch (restoreError) { failures.push(restoreError.message); }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Подписка не добавлена: ${error.message}${reason}`, { cause: error });
+    }
+    broadcast();
+    return profile.id;
+  });
 }
 
 /** Выбор подписки — и до подключения, и во время него (тогда конфиг ядра перезагружается). */
@@ -865,9 +897,38 @@ async function updateProfile(id) {
     // A routing transaction can replace the stored objects while the request is in flight.
     const current = store.data.profiles.find((x) => x.id === id && x.url === url);
     if (!current || profileUpdates.get(id) !== run) return;
-    Object.assign(current, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
-    store.save();
-    if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
+    const patch = {
+      proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format,
+      supportUrl: data.supportUrl, updatedAt: Date.now(),
+    };
+    const previous = Object.fromEntries(Object.keys(patch).map((field) => [field, current[field]]));
+    const affectsLive = () => store.data.activeProfileId === id || store.data.activeProfileId === MERGED;
+    let persisted = false;
+    let reloading = false;
+    Object.assign(current, patch);
+    try {
+      store.save();
+      persisted = true;
+      if (affectsLive()) {
+        reloading = true;
+        await applyConfig();
+      }
+    } catch (error) {
+      const latest = store.data.profiles.find((item) => item.id === id && item.url === url);
+      const failures = [];
+      if (latest?.updatedAt === patch.updatedAt && profileUpdates.get(id) === run) {
+        Object.assign(latest, previous);
+        if (persisted) {
+          try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+        }
+        if (reloading && affectsLive()) {
+          try { await applyConfig(); } catch (restoreError) { failures.push(restoreError.message); }
+        }
+      }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Обновление подписки не применено: ${error.message}${reason}`, { cause: error });
+    }
     broadcast();
   })().finally(() => {
     if (profileUpdates.get(id) === run) profileUpdates.delete(id);
@@ -1229,7 +1290,7 @@ function updateTray() {
           label: p.name,
           type: 'radio',
           checked: p.id === store.data.activeProfileId,
-          click: () => selectProfile(p.id).catch((e) => notify(APP_NAME, e.message)),
+          click: () => serial(() => selectProfile(p.id)).catch((e) => notify(APP_NAME, e.message)),
         })),
       },
       { type: 'separator' },
@@ -1270,6 +1331,7 @@ async function setSettingsNow(input) {
   const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
   const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
   let proxyAttempted = false;
+  let loginAttempted = false;
   const applyLiveProxy = async (enabled, port) => {
     if (enabled) {
       await waitForLocalListeners(core, [port]);
@@ -1290,9 +1352,18 @@ async function setSettingsNow(input) {
       await applyConfig();
       if (changeProxy) await applyLiveProxy(next.systemProxy, next.mixedPort);
     }
+    if (partial.launchAtLogin !== undefined && before.launchAtLogin !== next.launchAtLogin) {
+      loginAttempted = true;
+      syncLoginItem(next.launchAtLogin);
+    }
     store.save();
   } catch (error) {
     store.data.settings = before;
+    let loginRestoreError;
+    if (loginAttempted) {
+      try { syncLoginItem(before.launchAtLogin); }
+      catch (restoreError) { loginRestoreError = restoreError; }
+    }
     try {
       if (restart) {
         if (core.running || proxySetByUs) await disconnectNow();
@@ -1309,12 +1380,13 @@ async function setSettingsNow(input) {
       }
     } catch (rollbackError) {
       broadcast();
-      throw new Error(`${error.message}. Не удалось восстановить подключение: ${rollbackError.message}`);
+      const loginHint = loginRestoreError ? `. Автозапуск: ${loginRestoreError.message}` : '';
+      throw new Error(`${error.message}. Не удалось восстановить подключение: ${rollbackError.message}${loginHint}`, { cause: error });
     }
     broadcast();
+    if (loginRestoreError) throw new Error(`${error.message}. Не удалось восстановить автозапуск: ${loginRestoreError.message}`, { cause: error });
     throw error;
   }
-  if (partial.launchAtLogin !== undefined) syncLoginItem(next.launchAtLogin);
   if (partial.autoUpdateApp === true && !before.autoUpdateApp) updater.check().catch(() => {});
   if (partial.autoUpdateLists === true && !before.autoUpdateLists) scheduledGeoUpdate();
   broadcast();
@@ -1325,12 +1397,16 @@ async function setSettingsNow(input) {
 function syncLoginItem(on) {
   if (process.env.HALO_SNAP) return;
   const args = app.isPackaged ? [] : [path.resolve(__dirname, '..')];
-  if (process.platform === 'linux') {
-    // В AppImage process.execPath указывает во временную точку монтирования — запускаем сам файл .AppImage.
-    try { setLinuxAutostart(!!on, [process.env.APPIMAGE || process.execPath, ...args]); } catch { /* нет доступа к ~/.config */ }
-    return;
+  try {
+    if (process.platform === 'linux') {
+      // AppImage указывает на постоянный файл, а process.execPath — на точку монтирования.
+      setLinuxAutostart(!!on, [process.env.APPIMAGE || process.execPath, ...args]);
+    } else {
+      app.setLoginItemSettings({ openAtLogin: !!on, path: process.execPath, args });
+    }
+  } catch (error) {
+    throw new Error(`Не удалось настроить автозапуск Halo: ${error.message}`, { cause: error });
   }
-  app.setLoginItemSettings({ openAtLogin: !!on, path: process.execPath, args });
 }
 
 /**
@@ -1522,17 +1598,45 @@ function registerIpc() {
   handle('profile:scan', scanSubscriptions);
   handle('profile:remove', (id) => serial(async () => {
     if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
-    if (core.running && store.data.profiles.length === 1 && store.data.profiles[0].id === id) await disconnectNow();
+    const index = store.data.profiles.findIndex((profile) => profile.id === id);
+    if (index < 0) return;
+    const removed = store.data.profiles[index];
+    const previous = store.data.activeProfileId;
+    const beforePreferred = preferredSubscription;
+    const affectsActive = previous === id || previous === MERGED;
+    if (core.running && store.data.profiles.length === 1) await disconnectNow();
     store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
-    if (store.data.activeProfileId === id || (store.data.activeProfileId === MERGED && store.data.profiles.length < 2)) {
+    if (previous === id || (previous === MERGED && store.data.profiles.length < 2)) {
       store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    }
+    if (preferredSubscription === id) preferredSubscription = null;
+    try {
+      if (affectsActive) {
+        await applyConfig();
+        await applySelectedNode();
+      }
+      store.save();
+    } catch (error) {
+      store.data.profiles.splice(index, 0, removed);
+      store.data.activeProfileId = previous;
+      preferredSubscription = beforePreferred;
+      const failures = [];
+      if (affectsActive) {
+        try {
+          await applyConfig();
+          await applySelectedNode();
+        } catch (restoreError) {
+          failures.push(restoreError.message);
+        }
+      }
+      try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Подписка не удалена: ${error.message}${reason}`, { cause: error });
     }
     delete subscriptionScores[id];
     notified.delete(`${id}:quota`);
     notified.delete(`${id}:expire`);
-    if (preferredSubscription === id) preferredSubscription = null;
-    store.save();
-    await applyConfig().catch(() => {});
     broadcast();
   }));
   handle('profile:select', (id) => serial(() => selectProfile(id)));
@@ -1765,10 +1869,27 @@ function registerIpc() {
     else if (trust === undefined && previous?.trustedWifi) next.trustedWifi = previous.trustedWifi;
     store.data.appRules = action === null ? rules.filter((rule) => !matches(rule))
       : previous ? rules.map((rule) => matches(rule) ? next : rule) : [...rules, next];
-    store.save();
+    let attempted = false;
     try {
       if (connected) await assignProbePorts();
+      attempted = true;
       await refreshAppNetwork(process);
+      store.save();
+    } catch (error) {
+      store.data.appRules = rules;
+      const recovery = [];
+      if (connected) {
+        try { await assignProbePorts(); }
+        catch (restoreError) { recovery.push(restoreError.message); }
+      }
+      if (attempted) {
+        try { await refreshAppNetwork(process); }
+        catch (restoreError) { recovery.push(restoreError.message); }
+      }
+      try { store.save(); }
+      catch (restoreError) { recovery.push(restoreError.message); }
+      const reason = recovery.length ? `. Не удалось восстановить: ${recovery.join(' / ')}` : '';
+      throw new Error(`Правило приложения не применено: ${error.message}${reason}`, { cause: error });
     } finally {
       broadcast();
     }
@@ -1959,10 +2080,14 @@ function createUpdater() {
     lastStatus = state.status;
     if (state.status === 'available' && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
-      store.save();
-      notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`);
+      try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
+      try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
+      catch { /* the release is still shown in Settings */ }
     }
-    if (state.status === 'ready') notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`);
+    if (state.status === 'ready') {
+      try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
+      catch { /* a notification error must not turn a verified installer into a download error */ }
+    }
     broadcast();
   });
   updater.cleanup();
@@ -1979,24 +2104,56 @@ function openUpdatePage() {
   return shell.openExternal(page);
 }
 
-/** Отключает VPN (чтобы не остался системный прокси), запускает тихую установку и закрывает Halo. */
-async function installUpdate() {
+/** Restore the system proxy before passing control to the requested installer. */
+let installRun = null;
+function installUpdate() {
+  if (installRun) return installRun;
+  installRun = installUpdateNow().finally(() => { installRun = null; });
+  return installRun;
+}
+
+async function installUpdateNow() {
   if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
+  const wasConnected = connected;
+  let disconnected = false;
   quitting = true;
+  const stopping = disconnect();
+  const generation = autoConnectGeneration;
   try {
-    await disconnect();
+    await stopping;
+    disconnected = true;
     await updater.launchInstaller();
   } catch (error) {
     quitting = false;
+    if (wasConnected && disconnected && generation === autoConnectGeneration) {
+      try { await connect(); }
+      catch (reconnectError) {
+        throw new Error(`${error.message}. Не удалось восстановить VPN: ${reconnectError.message}`, { cause: error });
+      }
+    }
     throw error;
   }
   app.quit();
 }
 
-app.on('second-instance', (_e, argv) => {
-  showWindow();
-  handleDeepLink(argv);
-});
+let startupReady = false;
+let launchQueue = Promise.resolve();
+const pendingLaunches = [];
+
+function acceptLaunch(argv, raiseWindow = false) {
+  if (!startupReady) {
+    // OS launches can arrive while abandoned proxy recovery is still reading settings.
+    if (pendingLaunches.length < 8) pendingLaunches.push({ argv, raiseWindow });
+    return;
+  }
+  if (quitting) return;
+  if (raiseWindow) showWindow();
+  launchQueue = launchQueue.then(() => {
+    if (!quitting) return handleDeepLink(argv);
+  }).catch((error) => send('error', { message: error.message }));
+}
+
+app.on('second-instance', (_e, argv) => acceptLaunch(argv, true));
 
 // Имя в уведомлениях Windows берётся у ярлыка с этим AppUserModelId (appId из сборки).
 app.setAppUserModelId('app.halo.vpn');
@@ -2028,7 +2185,7 @@ app.whenReady().then(async () => {
   selectGeo(geoRoot()).then((selected) => {
     if (!installedGeo && selected) { installedGeo = selected; broadcast(); }
   }).catch(() => {});
-  core.on('traffic', (t) => send('traffic', t));
+  core.on('traffic', (t) => { if (connected) send('traffic', t); });
   core.on('log', (l) => send('log', l));
   core.on('exit', ({ reason }) => {
     if (connected) {
@@ -2052,7 +2209,8 @@ app.whenReady().then(async () => {
   tray.on('click', showWindow);
   updateTray();
 
-  syncLoginItem(store.data.settings.launchAtLogin);
+  try { syncLoginItem(store.data.settings.launchAtLogin); }
+  catch (error) { notify(APP_NAME, error.message); }
   refreshService()
     .catch(() => {})
     .then(() => process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
@@ -2100,7 +2258,12 @@ app.whenReady().then(async () => {
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');
-  handleDeepLink(process.argv);
+  startupReady = true;
+  acceptLaunch(process.argv);
+  for (const { argv, raiseWindow } of pendingLaunches.splice(0)) acceptLaunch(argv, raiseWindow);
+}).catch((error) => {
+  dialog.showErrorBox('Halo VPN не запустился', error?.message || String(error));
+  app.quit();
 });
 
 app.on('before-quit', (e) => {
