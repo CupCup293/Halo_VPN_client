@@ -1,7 +1,6 @@
 // Главный процесс Halo: окно, трей, подписки, ядро mihomo и связь с интерфейсом.
 const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, Notification, clipboard } = require('electron');
 const path = require('node:path');
-const { isIP } = require('node:net');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
@@ -13,6 +12,7 @@ const { createProxyReader } = require('./proxy-snapshot.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
 const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit, measureDownload } = require('./network-diagnostics.cjs');
+const { createDiagnosticSession, diagnoseHosts, parseProbeTarget, probeIp } = require('./web-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
 const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./subscription-pool.cjs');
@@ -1063,120 +1063,61 @@ const SERVICES = [
   { id: 'gosuslugi', name: 'Госуслуги', url: 'https://www.gosuslugi.ru/' },
 ];
 
-async function timedFetch(ses, url, timeout = 6000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  const t0 = Date.now();
-  try {
-    const opts = { signal: ctrl.signal, cache: 'no-store' };
-    let res = await ses.fetch(url, { ...opts, method: 'HEAD' });
-    const closeBody = (reply) => { void reply.body?.cancel().catch(() => {}); };
-    if (res.status === 405 || res.status === 501) {
-      closeBody(res);
-      res = await ses.fetch(url, { ...opts, method: 'GET' });
-    }
-    const result = { ok: res.ok, status: res.status, ms: Date.now() - t0 };
-    closeBody(res);
-    return result;
-  } catch {
-    return { ok: false, ms: null };
-  } finally {
-    clearTimeout(timer);
-  }
+const prepareDiagnosticSession = createDiagnosticSession(() => session.fromPartition('halo-diagnostics', { cache: false }));
+
+async function diagnosticScope() {
+  if (!connected || !core.running) throw new Error('Подключитесь, чтобы выполнить проверку');
+  const sessionId = connectedAt;
+  const port = store.data.settings.mixedPort;
+  const config = appliedConfig;
+  const nodeRevision = proxySelectionRevision;
+  const isCurrent = () => connected && core.running && sessionId === connectedAt && appliedConfig === config
+    && store.data.settings.mixedPort === port && proxySelectionRevision === nodeRevision;
+  const ses = await prepareDiagnosticSession({ key: JSON.stringify([sessionId, port]), port, isCurrent });
+  return {
+    isCurrent,
+    fetcher: (url, options) => {
+      if (!isCurrent()) throw new Error('Подключение изменилось во время проверки');
+      return ses.fetch(url, options);
+    },
+    readConnections: (signal) => core.api('GET', '/connections', undefined, signal),
+    observe: (connection) => observedRoute(connection, config),
+  };
 }
 
 async function checkServices() {
-  const ses = probeSession();
-  await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
-  const results = await Promise.all(SERVICES.map(async (s) => ({ ...s, ...(await timedFetch(ses, s.url)) })));
-  // Маршрут берём из последних соединений ядра.
-  try {
-    const { connections = [] } = (await core.api('GET', '/connections')) || {};
-    for (const r of results) {
-      const host = new URL(r.url).hostname;
-      const c = connections.find((x) => x.metadata?.host === host);
-      const observation = c && observedRoute(c, appliedConfig);
-      if (observation?.kind === 'adapter') r.route = 'direct';
-      else if (observation?.kind === 'vpn' || observation?.kind === 'direct' || observation?.kind === 'block') {
-        r.route = observation.kind;
-      }
-    }
-  } catch {
-    /* не важно */
-  }
-  return results;
+  const scope = await diagnosticScope();
+  const targets = SERVICES.map(({ url }) => ({ url, host: new URL(url).hostname }));
+  const results = await diagnoseHosts(targets, scope);
+  return SERVICES.map((service, i) => ({ ...service, ...results[i] }));
 }
 
 async function speedTest() {
-  if (!connected || !core.running) throw new Error('Подключитесь, чтобы проверить скорость');
-  const sessionId = connectedAt;
-  const port = store.data.settings.mixedPort;
-  const current = () => connected && core.running && sessionId === connectedAt && store.data.settings.mixedPort === port;
-  const ses = probeSession();
-  await ses.setProxy({ proxyRules: `127.0.0.1:${port}` });
+  const scope = await diagnosticScope();
   const expected = 20000000;
   try {
-    return await measureDownload((options) => ses.fetch(`https://speed.cloudflare.com/__down?bytes=${expected}`, options), expected, current);
+    return await measureDownload((options) => scope.fetcher(`https://speed.cloudflare.com/__down?bytes=${expected}`, options), expected, scope.isCurrent);
   } catch (error) {
     throw new Error(`Тест скорости не удался: ${error.name === 'TimeoutError' ? 'нет ответа за 60 с' : error.message}`);
   }
 }
 
-async function probe() {
-  const ses = probeSession();
-  await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
-  return ses;
-}
-
-async function ipInfo(ses, url, map) {
-  try {
-    const res = await ses.fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return null;
-    const info = map(await res.json());
-    return typeof info.ip === 'string' && isIP(info.ip) ? info : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Какой IP видят обычные сайты (напрямую) и какой — заблокированные (через VPN). */
+/** Какой IP получают диагностические адреса при текущих маршрутах. */
 async function checkIp() {
-  const ses = await probe();
+  const scope = await diagnosticScope();
   const [direct, vpn] = await Promise.all([
-    ipInfo(ses, `https://${IP_CHECK.direct}/?lang=ru`, (j) => ({ ip: j.ip, country: j.country, city: j.city, code: j.country_code })),
-    ipInfo(ses, `https://${IP_CHECK.vpn}/json`, (j) => ({ ip: j.ip, country: j.country, city: j.city, code: j.country })),
+    probeIp(scope.fetcher, `https://${IP_CHECK.direct}/?lang=ru`, (j) => ({ ip: j.ip, country: j.country, city: j.city, code: j.country_code })),
+    probeIp(scope.fetcher, `https://${IP_CHECK.vpn}/json`, (j) => ({ ip: j.ip, country: j.country, city: j.city, code: j.country })),
   ]);
+  if (!scope.isCurrent()) throw new Error('Маршрут изменился во время проверки. Повторите её');
   return { direct, vpn };
 }
 
-/** Открывает сайт через ядро и смотрит, каким правилом и куда он пошёл. */
 async function checkSite(input) {
-  const host = String(input).trim().replace(/^\w+:\/\//, '').split(/[/?#]/)[0].toLowerCase();
-  if (!host.includes('.')) throw new Error('Введите адрес сайта, например rutracker.org');
-  if (!core.running) throw new Error('Подключитесь, чтобы проверить сайт');
-  const ses = await probe();
-  const r = await timedFetch(ses, `https://${host}/`, 8000);
-  let match = null;
-  try {
-    for (let i = 0; i < 5 && !match && core.running; i++) {
-      const { connections = [] } = (await core.api('GET', '/connections')) || {};
-      match = connections.find((c) => c.metadata?.host === host) || connections.find((c) => c.metadata?.host?.endsWith(`.${host}`));
-      if (!match && i < 4) await new Promise((resolve) => setTimeout(resolve, 300));
-    }
-  } catch {
-    // The HTTP result is still useful if the local core did not supply a route.
-  }
-  const observed = match && observedRoute(match, appliedConfig);
-  const route = observed?.kind === 'adapter' ? 'direct' : observed?.kind === 'unknown' ? null : observed?.kind || null;
-  return {
-    host,
-    ok: r.ok,
-    status: r.status,
-    ms: r.ms,
-    rule: match ? `${match.rule}${match.rulePayload ? ' ' + match.rulePayload : ''}` : null,
-    route,
-    node: route === 'vpn' ? observed.outbound : null,
-  };
+  const target = parseProbeTarget(input);
+  const scope = await diagnosticScope();
+  const [result] = await diagnoseHosts([target], { ...scope, timeout: 8000 });
+  return { host: target.host, ...result };
 }
 
 /**
