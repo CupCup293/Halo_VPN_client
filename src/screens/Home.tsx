@@ -1,7 +1,7 @@
 // Главная: кнопка подключения, текущий узел, режимы, скорость и быстрые проверки.
 import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useRef, useState } from 'react';
-import type { IpInfo, Mode } from '../api';
+import type { IpInfo, Mode, Profile } from '../api';
 import { Card, Flag, Icon, Segmented, Sparkline, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 import { cleanName, delayClass, formatDuration, formatSpeed, protocolLabel } from '../util';
@@ -27,10 +27,31 @@ interface ServiceResult {
   status?: number;
 }
 
+type Servers = Profile['nodes'];
+const NO_SERVERS: Servers = [];
+const QUICK_LIMIT = 4;
+
+/** The quick list only needs four entries, not a fully sorted subscription. */
+function pickQuickNodes(nodes: Servers, delays: Record<string, number>): Servers {
+  const best: { node: Servers[number]; score: number }[] = [];
+  for (const node of nodes) {
+    const delay = Object.hasOwn(delays, node.name) ? delays[node.name] : undefined;
+    const score = delay === undefined ? Number.MAX_SAFE_INTEGER - 1
+      : delay > 0 && Number.isFinite(delay) ? delay : Number.MAX_SAFE_INTEGER;
+    const index = best.findIndex((entry) => entry.score > score);
+    if (index >= 0) best.splice(index, 0, { node, score });
+    else if (best.length < QUICK_LIMIT) best.push({ node, score });
+    if (best.length > QUICK_LIMIT) best.pop();
+  }
+  return best.map(({ node }) => node);
+}
+
 export function Home() {
   const { state, run, traffic, history, currentNode, delays, go, toast, refreshProxies } = useHalo();
-  const [busy, setBusy] = useState(false);
+  const [powerAction, setPowerAction] = useState<'connect' | 'disconnect' | null>(null);
+  const powerInFlight = useRef(false);
   const [now, setNow] = useState(Date.now());
+  const quickCache = useRef<{ nodes: Servers; delays: Record<string, number>; list: Servers } | null>(null);
   type ScopedCheck<T> = { scope: string; value?: T; pending: boolean };
   const [serviceCheck, setServiceCheck] = useState<ScopedCheck<ServiceResult[]> | null>(null);
   const [speedCheck, setSpeedCheck] = useState<ScopedCheck<number> | null>(null);
@@ -52,8 +73,11 @@ export function Home() {
   const checking = !!currentServices?.pending;
   const speed = currentSpeed?.value ?? null;
   const speedBusy = !!currentSpeed?.pending;
-  const ip = ipScope && ipState?.scope === ipScope ? ipState.result : undefined;
-  const ipBusy = !!(ipScope && ipState?.scope === ipScope && ipState.busy);
+  const currentIp = ipState?.scope === ipScope ? ipState : null;
+  const ip = currentIp?.result;
+  // A new route or a remounted screen is already waiting for a check,
+  // even before the delayed request has been sent.
+  const ipBusy = ipScope !== null && (currentIp === null || currentIp.busy);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -86,14 +110,23 @@ export function Home() {
   const down = formatSpeed(traffic.down);
   const up = formatSpeed(traffic.up);
 
-  const quick = [...(profile?.nodes || [])]
-    .sort((a, b) => (delays[a.name] || 1e9) - (delays[b.name] || 1e9))
-    .slice(0, 4);
+  const nodes = profile?.nodes ?? NO_SERVERS;
+  if (quickCache.current?.nodes !== nodes || quickCache.current.delays !== delays) {
+    quickCache.current = { nodes, delays, list: pickQuickNodes(nodes, delays) };
+  }
+  const quick = quickCache.current.list;
 
   async function toggle() {
-    setBusy(true);
-    await run('vpn:toggle');
-    setBusy(false);
+    if (!state || powerInFlight.current) return;
+    const action = state.connected ? 'disconnect' : 'connect';
+    powerInFlight.current = true;
+    setPowerAction(action);
+    try {
+      await run(action === 'connect' ? 'vpn:connect' : 'vpn:disconnect');
+    } finally {
+      powerInFlight.current = false;
+      setPowerAction(null);
+    }
   }
 
   async function checkAll() {
@@ -141,7 +174,7 @@ export function Home() {
       <div className="home-grid">
         <Card className="hero">
           <div className="hero-top">
-            <PowerButton on={state.connected} busy={busy} onClick={toggle} />
+            <PowerButton on={state.connected} busy={powerAction !== null} onClick={toggle} />
             <div className="hero-info">
               <AnimatePresence mode="wait">
                 <motion.p
@@ -151,7 +184,7 @@ export function Home() {
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 6 }}
                 >
-                  {busy ? (state.connected ? 'Отключение…' : 'Подключение…') : state.connected ? `Подключено · ${formatDuration(now - state.connectedAt)}` : 'Не подключено'}
+                  {powerAction ? (powerAction === 'connect' ? 'Подключение…' : 'Отключение…') : state.connected ? `Подключено · ${formatDuration(now - state.connectedAt)}` : 'Не подключено'}
                 </motion.p>
               </AnimatePresence>
               {profile ? (
@@ -181,9 +214,6 @@ export function Home() {
                     ) : (
                       <span className="muted">«{profile.name}»</span>
                     )}
-                    <button className="btn" onClick={() => go('servers')}>
-                      Сменить сервер ▾
-                    </button>
                   </div>
                 </>
               ) : (
@@ -204,7 +234,7 @@ export function Home() {
               <span className="muted row-between">
                 DNS
                 {state.connected && (
-                  <button className="link" onClick={checkIp} disabled={ipBusy} title="Проверить IP ещё раз">
+                  <button className="link" onClick={checkIp} disabled={ipBusy} title="Проверить IP ещё раз" aria-label="Проверить IP ещё раз">
                     ↻
                   </button>
                 )}
@@ -300,10 +330,16 @@ function IpFact({ label, info, busy, connected, accent }: { label: string; info?
       <span className="muted">{label}</span>
       <AnimatePresence mode="wait">
         <motion.span key={info?.ip || (busy ? 'busy' : 'none')} className={`mono ${accent ? 'accent' : ''}`} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-          {!connected ? '—' : busy && !info ? 'проверяю…' : info ? info.ip : 'нет ответа'}
+          {!connected ? '—' : busy ? (
+            <span className="ip-loading" role="status" aria-label="Проверяю IP">
+              <span aria-hidden="true" />
+              <span aria-hidden="true" />
+              <span aria-hidden="true" />
+            </span>
+          ) : info ? info.ip : 'нет ответа'}
         </motion.span>
       </AnimatePresence>
-      {info && <span className="muted sm-text">{[info.city, info.country].filter(Boolean).join(', ')}</span>}
+      {connected && !busy && info && <span className="muted sm-text">{[info.city, info.country].filter(Boolean).join(', ')}</span>}
     </div>
   );
 }

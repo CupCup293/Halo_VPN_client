@@ -5,6 +5,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
+const { createApplicationCatalog } = require('./app-catalog.cjs');
+const { createConflictRefresh, createProxyGuard } = require('./desktop-network-watch.cjs');
 const { startConnection, waitForLocalListeners, shutdownConnection } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
@@ -797,7 +799,9 @@ async function connectNow() {
   core.controller.port = await freePort();
   await assignProbePorts();
   await refreshAppNetwork();
-  await refreshConflicts().catch(() => {});
+  // connectNow already holds the lifecycle queue. Detect the adapter
+  // before the initial config instead of joining a queued background read.
+  await conflictsBeforeConnect(s.mixedPort).catch(() => {});
   await applyConfig();
   await startConnection(core, async () => {
     const protectedPort = appliedConfig?.listeners?.find(({ name }) => name === 'halo-kill-switch')?.port;
@@ -1121,34 +1125,66 @@ async function checkSite(input) {
 }
 
 /**
- * Другой VPN-клиент рядом (например, Clash Verge) не должен уводить трафик мимо Halo:
- * - чужой TUN → привязываем исходящий трафик ядра к настоящей сетевой карте;
- * - чужой системный прокси → возвращаем прокси на Halo, пока Halo подключён.
+ * When another VPN's adapter is active, bind Halo to the real interface
+ * before connecting. Conflict reporting and proxy repair are independent.
  */
-async function refreshConflicts() {
-  const s = store.data.settings;
-  conflicts = await detectConflicts(s.mixedPort);
-  const nextBind = conflicts.some((c) => c.kind === 'tun') ? await physicalInterface() : null;
-  if (nextBind !== bindInterface) {
-    bindInterface = nextBind;
-    await applyConfig().catch(() => {});
-  }
-  await guardProxy();
+async function scanConflicts(port) {
+  const reported = await detectConflicts(port);
+  const bind = reported.some(({ kind }) => kind === 'tun') ? await physicalInterface() : null;
+  return { reported, bind };
 }
 
-/** Пока Halo подключён с системным прокси, прокси должен указывать на Halo. */
-async function guardProxy() {
-  if (!connected && !proxySetByUs) return;
-  return serial(async () => {
-    const s = store.data.settings;
-    if (!connected) return restoreOwnedSystemProxy();
-    if (!s.systemProxy) return;
-    if (await foreignProxy(s.mixedPort)) {
-      await setSystemProxy(true, s.mixedPort);
-      proxySetByUs = true;
-    }
-  });
+async function conflictsBeforeConnect(port) {
+  const result = await scanConflicts(port);
+  conflicts = result.reported;
+  bindInterface = result.bind;
 }
+
+const refreshConflicts = createConflictRefresh({
+  readContext: () => quitting ? null : {
+    key: JSON.stringify([connectedAt, store.data.settings.mixedPort]),
+    port: store.data.settings.mixedPort,
+  },
+  scan: scanConflicts,
+  queued: serial,
+  commit: async ({ reported, bind }) => {
+    const reportChanged = JSON.stringify(conflicts) !== JSON.stringify(reported);
+    conflicts = reported;
+    if (bind === bindInterface) {
+      if (reportChanged) broadcast();
+      return;
+    }
+    const before = bindInterface;
+    bindInterface = bind;
+    if (connected) {
+      try {
+        await applyConfig();
+      } catch (error) {
+        bindInterface = before;
+        if (reportChanged) broadcast();
+        throw error;
+      }
+    }
+    broadcast();
+  },
+});
+
+const guardProxy = createProxyGuard({
+  queued: serial,
+  context: () => quitting || process.platform !== 'win32' ? null : {
+    connected,
+    owned: proxySetByUs,
+    enabled: store.data.settings.systemProxy,
+    ready: core.running,
+    port: store.data.settings.mixedPort,
+    session: connectedAt,
+  },
+  inspect: foreignProxy,
+  waitForPort: (port) => waitForLocalListeners(core, [port]),
+  restore: restoreOwnedSystemProxy,
+  claim: () => { proxySetByUs = true; },
+  write: (port) => setSystemProxy(true, port),
+});
 
 /** Предупреждения о подписке: срок < 3 дней, трафика < 10%. Не чаще раза в сутки. */
 function checkSubscriptionAlerts() {
@@ -1626,6 +1662,15 @@ function handle(channel, fn) {
   });
 }
 
+const applicationCatalog = createApplicationCatalog({
+  running: runningProcesses,
+  installed: installedApps,
+  loadIcon: async (file) => {
+    const icon = await app.getFileIcon(file, { size: 'normal' });
+    return icon.isEmpty() ? undefined : icon.toDataURL();
+  },
+});
+
 function registerIpc() {
   handle('state:get', () => publicState());
   handle('vpn:toggle', toggle);
@@ -1978,18 +2023,7 @@ function registerIpc() {
     }
     return true;
   }));
-  handle('apps:running', async () => {
-    const list = await runningProcesses();
-    return Promise.all(
-      list.map(async (p) => {
-        try {
-          return { ...p, icon: (await app.getFileIcon(p.path, { size: 'normal' })).toDataURL() };
-        } catch {
-          return p;
-        }
-      }),
-    );
-  });
+  handle('apps:running', () => applicationCatalog('running'));
   handle('apps:pickExe', async () => {
     const r = await dialog.showOpenDialog(win, { filters: [{ name: 'Программы', extensions: ['exe'] }], properties: ['openFile'] });
     if (r.canceled || !r.filePaths[0]) return null;
@@ -2020,18 +2054,7 @@ function registerIpc() {
     await refreshConflicts();
     return conflicts;
   });
-  handle('apps:installed', async () => {
-    const list = await installedApps();
-    return Promise.all(
-      list.map(async (p) => {
-        try {
-          return { ...p, icon: (await app.getFileIcon(p.path, { size: 'normal' })).toDataURL() };
-        } catch {
-          return p;
-        }
-      }),
-    );
-  });
+  handle('apps:installed', () => applicationCatalog('installed'));
   handle('profile:rename', (id, name) => serial(() => {
     const profile = store.data.profiles.find((item) => item.id === id);
     if (!profile) throw new Error('Подписка не найдена');

@@ -103,12 +103,17 @@ export function installMock() {
         case 'state:get':
           return state as T;
         case 'vpn:toggle':
+        case 'vpn:connect':
+        case 'vpn:disconnect': {
+          const connected = ch === 'vpn:toggle' ? !state.connected : ch === 'vpn:connect';
+          if (connected === state.connected) return undefined as T;
           await new Promise((r) => setTimeout(r, 900));
           set({
-            connected: !state.connected, connectedAt: state.connected ? 0 : Date.now(),
-            mainExit: state.connected ? null : state.selectedNode || nodes[0][0],
+            connected, connectedAt: connected ? Date.now() : 0,
+            mainExit: connected ? state.selectedNode || nodes[0][0] : null,
           });
           return undefined as T;
+        }
         case 'settings:set': {
           const p = args[0] as Partial<State['settings']>;
           set({ settings: { ...state.settings, ...p, categories: { ...state.settings.categories, ...(p.categories || {}) } } });
