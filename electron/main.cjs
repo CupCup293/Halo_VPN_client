@@ -822,12 +822,33 @@ async function addProfile(input, name) {
     supportUrl: data.supportUrl,
     updatedAt: Date.now(),
   };
-  store.data.profiles.push(profile);
-  if (!store.data.activeProfileId) store.data.activeProfileId = profile.id;
-  store.save();
-  if (store.data.activeProfileId === profile.id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
-  broadcast();
-  return profile.id;
+  return serial(async () => {
+    if (quitting) throw new Error('Halo завершает работу');
+    if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
+    const before = store.data.activeProfileId;
+    store.data.profiles.push(profile);
+    if (!before) store.data.activeProfileId = profile.id;
+    const needsConfig = store.data.activeProfileId === profile.id || before === MERGED;
+    try {
+      if (needsConfig) await applyConfig();
+      store.save();
+    } catch (error) {
+      store.data.profiles = store.data.profiles.filter((item) => item.id !== profile.id);
+      store.data.activeProfileId = before;
+      const failures = [];
+      if (needsConfig) {
+        try { await applyConfig(); }
+        catch (restoreError) { failures.push(restoreError.message); }
+      }
+      try { store.save(); }
+      catch (restoreError) { failures.push(restoreError.message); }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Подписка не добавлена: ${error.message}${reason}`, { cause: error });
+    }
+    broadcast();
+    return profile.id;
+  });
 }
 
 /** Выбор подписки — и до подключения, и во время него (тогда конфиг ядра перезагружается). */
@@ -1269,7 +1290,7 @@ function updateTray() {
           label: p.name,
           type: 'radio',
           checked: p.id === store.data.activeProfileId,
-          click: () => selectProfile(p.id).catch((e) => notify(APP_NAME, e.message)),
+          click: () => serial(() => selectProfile(p.id)).catch((e) => notify(APP_NAME, e.message)),
         })),
       },
       { type: 'separator' },
@@ -1848,10 +1869,27 @@ function registerIpc() {
     else if (trust === undefined && previous?.trustedWifi) next.trustedWifi = previous.trustedWifi;
     store.data.appRules = action === null ? rules.filter((rule) => !matches(rule))
       : previous ? rules.map((rule) => matches(rule) ? next : rule) : [...rules, next];
-    store.save();
+    let attempted = false;
     try {
       if (connected) await assignProbePorts();
+      attempted = true;
       await refreshAppNetwork(process);
+      store.save();
+    } catch (error) {
+      store.data.appRules = rules;
+      const recovery = [];
+      if (connected) {
+        try { await assignProbePorts(); }
+        catch (restoreError) { recovery.push(restoreError.message); }
+      }
+      if (attempted) {
+        try { await refreshAppNetwork(process); }
+        catch (restoreError) { recovery.push(restoreError.message); }
+      }
+      try { store.save(); }
+      catch (restoreError) { recovery.push(restoreError.message); }
+      const reason = recovery.length ? `. Не удалось восстановить: ${recovery.join(' / ')}` : '';
+      throw new Error(`Правило приложения не применено: ${error.message}${reason}`, { cause: error });
     } finally {
       broadcast();
     }
@@ -2147,7 +2185,7 @@ app.whenReady().then(async () => {
   selectGeo(geoRoot()).then((selected) => {
     if (!installedGeo && selected) { installedGeo = selected; broadcast(); }
   }).catch(() => {});
-  core.on('traffic', (t) => send('traffic', t));
+  core.on('traffic', (t) => { if (connected) send('traffic', t); });
   core.on('log', (l) => send('log', l));
   core.on('exit', ({ reason }) => {
     if (connected) {
@@ -2223,6 +2261,9 @@ app.whenReady().then(async () => {
   startupReady = true;
   acceptLaunch(process.argv);
   for (const { argv, raiseWindow } of pendingLaunches.splice(0)) acceptLaunch(argv, raiseWindow);
+}).catch((error) => {
+  dialog.showErrorBox('Halo VPN не запустился', error?.message || String(error));
+  app.quit();
 });
 
 app.on('before-quit', (e) => {

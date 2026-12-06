@@ -260,24 +260,29 @@ class Core extends EventEmitter {
     this.stopTraffic();
     const ctrl = new AbortController();
     this.trafficAbort = ctrl;
+    let reader;
+    const current = () => this.trafficAbort === ctrl && !ctrl.signal.aborted;
+    const cancelReader = () => { void reader?.cancel().catch(() => {}); };
+    ctrl.signal.addEventListener('abort', cancelReader, { once: true });
     try {
       const res = await fetch(`http://127.0.0.1:${this.controller.port}/traffic`, {
         headers: { Authorization: `Bearer ${this.controller.secret}` },
         signal: ctrl.signal,
       });
-      if (!res.ok || !res.body) {
-        await res.body?.cancel().catch(() => {});
+      if (!current() || !res.ok || !res.body) {
+        void res.body?.cancel().catch(() => {});
+        if (!current()) return;
         throw new Error(`Поток трафика недоступен (HTTP ${res.status})`);
       }
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
-      for (;;) {
+      while (current()) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || !current()) break;
         buf += dec.decode(value, { stream: true });
         let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
+        while (current() && (nl = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
           if (line) {
@@ -295,6 +300,10 @@ class Core extends EventEmitter {
       }
     } catch {
       /* поток закрыт */
+    } finally {
+      ctrl.signal.removeEventListener('abort', cancelReader);
+      cancelReader();
+      reader?.releaseLock();
     }
     // Поток оборвался сам (перезагрузка конфига, сбой) — переподключаемся, пока ядро работает.
     if (this.trafficAbort === ctrl && !ctrl.signal.aborted && this.running) {
