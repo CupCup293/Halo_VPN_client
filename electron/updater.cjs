@@ -95,8 +95,9 @@ function reportIssue(error, phase) {
 
 /** «v1.6.0» → [1, 6, 0]; суффиксы вроде -beta отбрасываются. null — не версия. */
 function parseVersion(text) {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(text || '').trim());
-  return m ? m.slice(1).map(Number) : null;
+  const m = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:[-+][0-9A-Za-z.-]+)?$/.exec(String(text || '').trim());
+  const parts = m?.slice(1).map(Number);
+  return parts?.every(Number.isSafeInteger) ? parts : null;
 }
 
 /** >0, если a новее b; 0 — одинаковые; null — одна из версий не разобрана. */
@@ -131,7 +132,7 @@ function releaseInfo(release, { offline = false } = {}) {
   if (!/^v?\d+\.\d+\.\d+$/.test(tag)) return null;
   const version = parseVersion(tag)?.join('.');
   if (!version) return null;
-  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const assets = Array.isArray(release.assets) ? release.assets.filter((asset) => asset && typeof asset === 'object') : [];
   const file = `Halo-Setup-${version}${offline ? '-Offline' : ''}.exe`;
   const installer = assets.find((a) => a.name === file);
   const checksum = assets.find((a) => a.name === `${file}.sha256`);
@@ -156,7 +157,8 @@ async function publicRelease(doFetch, repo, current, { offline, canInstall, sign
   const final = response.url;
   const tag = final?.startsWith(prefix) ? final.slice(prefix.length) : '';
   if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул адрес стабильного релиза.');
-  const version = parseVersion(tag).join('.');
+  const version = parseVersion(tag)?.join('.');
+  if (!version) throw new UpdateIssue('INVALID_VERSION', 'GitHub вернул некорректный номер версии.');
   const info = { version, page: final, notes: '', publishedAt: 0, installer: null, checksumUrl: null };
   if (!canInstall || compareVersions(version, current) <= 0) return info;
   const name = `Halo-Setup-${version}${offline ? '-Offline' : ''}.exe`;
@@ -187,13 +189,14 @@ class Updater extends EventEmitter {
    * @param {() => Promise<typeof fetch>} o.getFetch  fetch, который сейчас нужно использовать (напрямую или через VPN)
    * @param {boolean} o.canInstall      установка возможна (собранная версия под Windows)
    */
-  constructor({ currentVersion, repo, downloadDir, getFetch, canInstall, offline = false }) {
+  constructor({ currentVersion, repo, downloadDir, getFetch, canInstall, offline = false, officialAssets = false }) {
     super();
     this.offline = offline;
     this.repo = repo;
     this.downloadDir = downloadDir;
     this.getFetch = getFetch;
     this.canInstall = canInstall;
+    this.officialAssets = officialAssets;
     this.state = { status: 'idle', current: currentVersion, canInstall };
     this.release = null;
     this.file = null;
@@ -240,6 +243,16 @@ class Updater extends EventEmitter {
           let payload;
           try { payload = JSON.parse(text); } catch { throw issue; }
           info = releaseInfo(payload, { offline: this.offline });
+          if (info && this.officialAssets) {
+            const base = `https://github.com/${this.repo}/releases`;
+            const tag = payload.tag_name.trim();
+            info.page = `${base}/tag/${tag}`;
+            const asset = info.installer && `${base}/download/${tag}/${info.installer.name}`;
+            if (!asset || info.installer.url !== asset || info.checksumUrl !== `${asset}.sha256`) {
+              info.installer = null;
+              info.checksumUrl = null;
+            }
+          }
         } else {
           const problem = httpIssue(res);
           // Only a confirmed exhausted REST quota. A rejection or a Retry-After still stops the check.
@@ -289,17 +302,24 @@ class Updater extends EventEmitter {
       const sumRes = await doFetch(release.checksumUrl, { signal, cache: 'no-store' });
       if (!sumRes.ok) throw httpIssue(sumRes);
       const invalid = new UpdateIssue('INVALID_CHECKSUM', 'файл контрольной суммы повреждён');
-      const expected = parseSha256(await readMetadata(sumRes, MAX_CHECKSUM_METADATA, signal, invalid));
+      const expected = parseNamedChecksum(await readMetadata(sumRes, MAX_CHECKSUM_METADATA, signal, invalid),
+        this.officialAssets ? release.installer.name : undefined);
       if (!expected) throw invalid;
       phase = 'file';
       signal = undefined;
 
-      fs.mkdirSync(this.downloadDir, { recursive: true });
+      fs.mkdirSync(this.downloadDir, { recursive: true, mode: 0o700 });
       if (await matchesInstaller(target, expected)) {
         this.file = target;
         this.expectedSha256 = expected;
         this.set({ status: 'ready', progress: 1 });
         return this.state;
+      }
+      // Clean stale partial files before opening the response. A blocked path
+      // must not leave the HTTP response streaming into an unread socket.
+      if (fs.existsSync(partial)) {
+        if (fs.lstatSync(partial).isDirectory()) throw new UpdateIssue('EISDIR', 'путь временного файла занят каталогом (EISDIR)');
+        fs.unlinkSync(partial);
       }
       phase = 'download';
       signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT);
@@ -327,10 +347,10 @@ class Updater extends EventEmitter {
         },
       });
       // Enforce the same deadline while reading the body, even if the fetch adapter only aborts headers.
-      await pipeline(Readable.fromWeb(res.body), verifyChunk, fs.createWriteStream(partial), { signal });
+      await pipeline(Readable.fromWeb(res.body), verifyChunk, fs.createWriteStream(partial, { flags: 'wx', mode: 0o600 }), { signal });
       signal = undefined;
       phase = 'verify';
-      if (hash.digest('hex') !== expected) throw new UpdateIssue('CHECKSUM_MISMATCH', 'контрольная сумма не совпала, файл повреждён');
+      if (!received || hash.digest('hex') !== expected) throw new UpdateIssue('CHECKSUM_MISMATCH', 'контрольная сумма не совпала, файл повреждён');
       phase = 'file';
       fs.renameSync(partial, target);
       this.file = target;
@@ -404,8 +424,8 @@ class Updater extends EventEmitter {
 
 async function matchesInstaller(file, expected) {
   try {
-    const stat = await fs.promises.stat(file);
-    if (!stat.isFile() || stat.size > MAX_INSTALLER) return false;
+    const stat = await fs.promises.lstat(file);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_INSTALLER) return false;
     const hash = crypto.createHash('sha256');
     let bytes = 0;
     for await (const chunk of fs.createReadStream(file)) {
@@ -419,4 +439,12 @@ async function matchesInstaller(file, expected) {
   }
 }
 
-module.exports = { Updater, parseVersion, compareVersions, repoFromPackage, parseSha256, releaseInfo };
+function parseNamedChecksum(text, name) {
+  const digest = parseSha256(text);
+  if (!digest || !name) return digest;
+  const fields = text.trim().split(/\s+/);
+  return fields.length === 2 && fields[1].replace(/^\*/, '') === name ? digest : null;
+}
+
+module.exports = { Updater, parseVersion, compareVersions, repoFromPackage, parseSha256, releaseInfo,
+  parseNamedChecksum, matchesInstaller, readMetadata, MAX_INSTALLER, MAX_CHECKSUM_METADATA };

@@ -25,7 +25,8 @@ const { ServiceClient } = require('./service.cjs');
 const bundledCoreVersion = require('./core-release.cjs');
 const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
-const { Updater, repoFromPackage } = require('./updater.cjs');
+const { Updater, repoFromPackage, matchesInstaller } = require('./updater.cjs');
+const { prepareUpdateRecovery, recoveryInfo, pruneRecovery } = require('./update-recovery.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
@@ -226,6 +227,7 @@ async function selectNodeNow(name) {
   }
   broadcast();
   if (core.running && name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
+  return true;
 }
 
 function broadcast() {
@@ -538,17 +540,34 @@ async function sampleConnections(request) {
   if (!result || !Object.hasOwn(result, 'connections') || (result.connections !== null && !Array.isArray(result.connections))) {
     throw new Error('Ядро не вернуло список соединений');
   }
-  const connections = result.connections || [];
-  if (connections.some((connection) => typeof connection?.id !== 'string' || !connection.id)) {
-    throw new Error('Ядро вернуло неполный список соединений');
-  }
+  const rawRows = result.connections || [];
   const seen = new Map();
-  for (const connection of connections) {
+  const connections = [];
+  const text = (value) => typeof value === 'string' ? value : '';
+  for (const raw of rawRows) {
+    if (typeof raw?.id !== 'string' || !raw.id || seen.has(raw.id)) {
+      throw new Error('Ядро вернуло неполный список соединений');
+    }
+    const metadata = raw.metadata;
+    const connection = { ...raw, start: text(raw.start), rule: text(raw.rule), rulePayload: text(raw.rulePayload),
+      metadata: {
+        host: text(metadata?.host), destinationIP: text(metadata?.destinationIP),
+        destinationPort: text(metadata?.destinationPort), process: text(metadata?.process),
+        processPath: text(metadata?.processPath), network: text(metadata?.network),
+      },
+      chains: Array.isArray(raw.chains) ? raw.chains.filter((chain) => typeof chain === 'string') : [],
+    };
     const process = connectionProcess(connection);
-    const observation = activeObservations.get(connection.id) || observedRoute(connection, appliedConfig);
+    const previous = activeObservations.get(connection.id);
+    // After an ID is reused, don't attach the preceding connection's rule or route.
+    const observation = previous && previous.start === connection.start ? previous : observedRoute(connection, appliedConfig);
     connection.observation = observation;
     connection.process = process;
     seen.set(connection.id, observation);
+    connections.push(connection);
+  }
+  // Nothing above changes saved observations until the whole sample has been validated.
+  for (const { process, observation } of connections) {
     if (!process) continue;
     const previous = appObservations.get(process);
     const start = Date.parse(observation.start) || observation.observedAt;
@@ -889,7 +908,7 @@ async function subFetch(url) {
 
 async function addProfile(input, name) {
   const url = validate.subscriptionUrl(input);
-  if (!url) throw new Error('Введите ссылку на подписку, которая начинается с https://');
+  if (!url) throw new Error('Введите ссылку на подписку, которая начинается с http:// или https://');
   if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
   const data = await subFetch(url);
   if (store.data.profiles.some((p) => p.url === url)) throw new Error('Эта подписка уже добавлена');
@@ -1369,7 +1388,8 @@ function updateTray() {
 
 function updateTrayItems() {
   const u = updater?.state;
-  if (u?.status === 'ready' && u.canInstall) return [{ label: `Установить обновление ${u.latest}`, click: () => installUpdate().catch((e) => notify(APP_NAME, e.message)) }];
+  if (u?.status === 'ready' && u.canInstall) return [{ label: u.preparingRecovery ? 'Готовим копию для восстановления…' : `Установить обновление ${u.latest}`,
+    enabled: !u.preparingRecovery, click: () => installUpdate().catch((e) => notify(APP_NAME, e.message)) }];
   if (u?.status === 'available') {
     return [{ label: `Доступна версия ${u.latest}`, click: () => (u.canInstall ? updater.download().catch((e) => notify(APP_NAME, e.message)) : openUpdatePage()) }];
   }
@@ -1500,7 +1520,7 @@ async function autoConnect() {
 async function nodeDelay(name) {
   try {
     const r = await core.api('GET', `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(TEST_URL)}&timeout=${DELAY_TIMEOUT}`);
-    return r?.delay || 0;
+    return Number.isFinite(r?.delay) && r.delay > 0 ? r.delay : 0;
   } catch {
     return 0;
   }
@@ -2044,9 +2064,14 @@ function registerIpc() {
     const session = connectedAt;
     const profileId = store.data.activeProfileId;
     const revision = proxyRevision;
+    if (typeof name !== 'string' || !store.activeProfile?.proxies.some((proxy) => proxy.name === name)) {
+      throw new Error('Этот сервер больше не входит в активную подписку');
+    }
     const delay = await nodeDelay(name);
-    return connected && core.running && connectedAt === session && store.data.activeProfileId === profileId &&
-      proxyRevision === revision ? delay : null;
+    if (!connected || !core.running || connectedAt !== session || store.data.activeProfileId !== profileId ||
+        proxyRevision !== revision) return null;
+    send('delay', { name, delay, profileId, connectedAt: session, proxyRevision: revision, checkedAt: Date.now() });
+    return delay;
   });
   handle('check:ip', checkIp);
   handle('check:site', checkSite);
@@ -2117,6 +2142,7 @@ function registerIpc() {
   handle('update:download', () => updater.download());
   handle('update:install', installUpdate);
   handle('update:page', openUpdatePage);
+  handle('update:recovery', openUpdateRecovery);
   handle('clipboard:read', () => clipboard.readText());
   handle('clipboard:write', (text) => clipboard.writeText(String(text)));
   handle('win:minimize', () => win.minimize());
@@ -2134,27 +2160,49 @@ function createUpdater() {
     getFetch: networkFetch,
     canInstall: app.isPackaged && process.platform === 'win32',
     offline: bundledGeo(),
+    officialAssets: true,
   });
   let lastStatus = updater.state.status;
+  let preparing = false;
   updater.on('state', (state) => {
-    if (state.status === lastStatus) {
+    if (state.status === lastStatus && !!state.preparingRecovery === preparing) {
       send('update', state); // прогресс загрузки — без пересылки всего состояния
       return;
     }
+    const statusChanged = lastStatus !== state.status;
     lastStatus = state.status;
-    if (state.status === 'available' && store.data.updateNotified !== state.latest) {
+    preparing = !!state.preparingRecovery;
+    if (statusChanged && state.status === 'available' && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
       try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
       try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
       catch { /* the release is still shown in Settings */ }
     }
-    if (state.status === 'ready') {
+    if (statusChanged && state.status === 'ready') {
       try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
       catch { /* a notification error must not turn a verified installer into a download error */ }
     }
     broadcast();
   });
   updater.cleanup();
+  if (updater.canInstall) {
+    recoveryInfo(updater.downloadDir, updater.state.current, updater.offline).then(async (kit) => {
+      if (!kit || !(await matchesInstaller(path.join(kit.directory, kit.file), kit.sha256))) return;
+      updater.set({ recoveryVersion: kit.version });
+      await pruneRecovery(updater.downloadDir, kit.version, updater.offline);
+    }).catch(() => {});
+  }
+}
+
+async function openUpdateRecovery() {
+  const kit = await recoveryInfo(updater.downloadDir, updater.state.current, updater.offline);
+  if (!kit || !(await matchesInstaller(path.join(kit.directory, kit.file), kit.sha256))) {
+    updater.set({ recoveryVersion: undefined });
+    throw new Error('Предыдущий установщик недоступен или изменился. Возьмите его со страницы релизов GitHub.');
+  }
+  const problem = await shell.openPath(kit.directory);
+  if (problem) throw new Error('Не удалось открыть папку восстановления Halo.');
+  return true;
 }
 
 function scheduledUpdateCheck() {
@@ -2178,6 +2226,25 @@ function installUpdate() {
 
 async function installUpdateNow() {
   if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
+  if (!updater.canInstall || quitting) throw new Error('Установка обновления сейчас недоступна');
+  updater.set({ preparingRecovery: true, error: undefined });
+  try {
+    await prepareUpdateRecovery({
+      root: updater.downloadDir, repo: updater.repo, current: updater.state.current, offline: updater.offline,
+      getFetch: networkFetch,
+      saveSettings: (file) => serial(async () => {
+        if (quitting) throw new Error('Halo уже закрывается');
+        await fs.writeFile(file, JSON.stringify(store.data, null, 2), { mode: 0o600, flag: 'wx', flush: true });
+      }),
+    });
+  } catch {
+    const message = 'Не удалось сохранить прежний установщик и копию настроек. VPN не отключён. Повторите попытку или откройте GitHub.';
+    updater.set({ error: message, diagnostic: { phase: 'launch', code: 'RECOVERY_PREP_FAILED' } });
+    throw new Error(message);
+  } finally {
+    updater.set({ preparingRecovery: false });
+  }
+  if (quitting) throw new Error('Halo уже закрывается');
   const wasConnected = connected;
   let disconnected = false;
   quitting = true;

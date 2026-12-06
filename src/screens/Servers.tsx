@@ -12,9 +12,10 @@ const EMPTY_NODES: Node[] = [];
 const countries = new Intl.DisplayNames(['ru'], { type: 'region' });
 
 export function Servers() {
-  const { state, run, delays, recordDelays, currentNode, refreshProxies, toast } = useHalo();
+  const { state, run, delays, currentNode, refreshProxies, toast } = useHalo();
   const [q, setQ] = useState('');
-  const [testing, setTesting] = useState(false);
+  const [pendingTest, setPendingTest] = useState<{ scope: string; name: string | null } | null>(null);
+  const pendingRef = useRef<typeof pendingTest>(null);
   const [fastestFirst, setFastestFirst] = useState(() => {
     try { return localStorage.getItem(FASTEST_KEY) === 'true'; }
     catch { return false; }
@@ -23,7 +24,9 @@ export function Servers() {
   const latestDelayScope = useRef(delayScope);
   latestDelayScope.current = delayScope;
   const [region, setRegion] = useState('all');
-  const [testingOne, setTestingOne] = useState<string | null>(null);
+  const activeTest = pendingTest?.scope === delayScope ? pendingTest : null;
+  const testing = activeTest?.name === null;
+  const testingOne = activeTest?.name ?? null;
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
   const nodes = profile?.nodes || EMPTY_NODES;
   const indexed = useMemo(() => nodes.map((node) => {
@@ -41,31 +44,39 @@ export function Servers() {
     .map(({ node }) => node), [indexed, activeRegion, query]);
   const list = useMemo(() => {
     if (!fastestFirst) return filtered;
-    const rank = (name: string) => delays[name] > 0 ? delays[name] : delays[name] === 0 ? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER - 1;
+    const rank = (name: string) => {
+      const delay = Object.hasOwn(delays, name) ? delays[name] : undefined;
+      return delay === undefined ? Number.MAX_SAFE_INTEGER - 1 : delay === 0 ? Number.MAX_SAFE_INTEGER : delay;
+    };
     return [...filtered].sort((a, b) => rank(a.name) - rank(b.name));
   }, [filtered, fastestFirst, delays]);
 
-  async function testAll() {
-    setTesting(true);
-    const r = await run<Record<string, number> | null>('proxy:testAll');
-    if (r && latestDelayScope.current === delayScope) {
-      // Results already arrive with their individual measurement times.
-      const alive = nodes.filter((n) => r[n.name] > 0).length;
-      if (!alive) toast('Ни один сервер не ответил за 5 с — проверьте интернет или подписку');
+  async function test(name: string | null) {
+    if (!state?.connected || pendingRef.current?.scope === delayScope) return;
+    const task = { scope: delayScope, name };
+    pendingRef.current = task;
+    setPendingTest(task);
+    try {
+      if (name !== null) {
+        // The main process publishes the sample with its own scope and timestamp.
+        await run('proxy:test', name);
+        return;
+      }
+      const result = await run<Record<string, number> | null>('proxy:testAll');
+      if (!result || pendingRef.current !== task || latestDelayScope.current !== delayScope) return;
+      if (nodes.length && !nodes.some((node) => Object.hasOwn(result, node.name) && result[node.name] > 0)) {
+        toast('Ни один сервер не ответил за 5 с — проверьте интернет или подписку');
+      }
+    } finally {
+      if (pendingRef.current === task) {
+        pendingRef.current = null;
+        setPendingTest(null);
+      }
     }
-    setTesting(false);
-  }
-
-  async function testOne(name: string) {
-    setTestingOne(name);
-    const d = await run<number | null>('proxy:test', name);
-    if (d != null && latestDelayScope.current === delayScope) recordDelays({ [name]: d });
-    setTestingOne(null);
   }
 
   async function select(name: string) {
-    await run('proxy:select', name);
-    refreshProxies();
+    if (await run<boolean>('proxy:select', name) && latestDelayScope.current === delayScope) refreshProxies();
   }
 
   if (!profile) {
@@ -88,7 +99,7 @@ export function Servers() {
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Поиск узла, страны или протокола" />
         </label>
         <span className="spacer" />
-        <button className="btn btn-soft" onClick={testAll} disabled={testing || testingOne !== null}>
+        <button className="btn btn-soft" onClick={() => test(null)} disabled={!state?.connected || !nodes.length || !!activeTest} title={!state?.connected ? 'Подключитесь, чтобы проверить задержку' : undefined}>
           {testing ? <span className="spinner" /> : <Icon name="bolt" size={16} />} Проверить задержку
         </button>
       </header>
@@ -120,7 +131,7 @@ export function Servers() {
         {list.length === 0 && <div className="empty">Узлы не найдены. <button className="btn btn-soft" onClick={() => { setQ(''); setRegion('all'); }}>Сбросить поиск и фильтры</button></div>}
         {list.map((n) => {
           const active = n.name === currentNode;
-          const d = delays[n.name];
+          const d = Object.hasOwn(delays, n.name) ? delays[n.name] : undefined;
           return (
             <motion.div key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} layout="position">
               <button type="button" className="node-select grow" onClick={() => select(n.name)} aria-pressed={active}>
@@ -135,9 +146,9 @@ export function Servers() {
                 className={`mono delay-btn ${d === 0 ? 'orange' : delayClass(d)}`}
                 title={d === 0 ? 'Сервер не ответил за 5 секунд. Нажмите, чтобы проверить ещё раз' : 'Проверить этот узел'}
                 aria-label={`Проверить задержку: ${n.name}`}
-                disabled={testing || testingOne !== null}
+                disabled={!!activeTest}
                 onClick={() => {
-                  if (state?.connected) void testOne(n.name);
+                  if (state?.connected) void test(n.name);
                   else toast('Подключитесь, чтобы проверить задержку');
                 }}
               >

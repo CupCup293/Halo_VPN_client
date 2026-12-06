@@ -183,7 +183,9 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         const forScope = scopeFor(d.profileId, d.connectedAt, d.proxyRevision);
         if (disposed || scopeRef.current !== forScope) return;
         queuedScope = forScope;
-        queuedDelays.set(d.name, [d.name, d.delay, d.checkedAt ?? Date.now()]);
+        const at = d.checkedAt ?? Date.now();
+        const previous = queuedDelays.get(d.name);
+        if (!previous || (previous[2] ?? 0) <= at) queuedDelays.set(d.name, [d.name, d.delay, at]);
         if (pendingDelay === null) pendingDelay = setTimeout(flushDelay, 32);
       }),
       halo.onTraffic((t) => {

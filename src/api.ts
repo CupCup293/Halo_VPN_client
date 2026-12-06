@@ -223,6 +223,8 @@ export interface UpdateState {
   progress?: number;
   error?: string;
   checkedAt?: number;
+  preparingRecovery?: boolean;
+  recoveryVersion?: string;
   diagnostic?: UpdateDiagnostic;
 }
 
