@@ -25,7 +25,8 @@ const { ServiceClient } = require('./service.cjs');
 const bundledCoreVersion = require('./core-release.cjs');
 const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
-const { Updater, repoFromPackage } = require('./updater.cjs');
+const { Updater, repoFromPackage, matchesInstaller } = require('./updater.cjs');
+const { prepareUpdateRecovery, recoveryInfo, pruneRecovery } = require('./update-recovery.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
@@ -1393,7 +1394,8 @@ function updateTray() {
 
 function updateTrayItems() {
   const u = updater?.state;
-  if (u?.status === 'ready' && u.canInstall) return [{ label: `Установить обновление ${u.latest}`, click: () => installUpdate().catch((e) => notify(APP_NAME, e.message)) }];
+  if (u?.status === 'ready' && u.canInstall) return [{ label: u.preparingRecovery ? 'Готовим копию для восстановления…' : `Установить обновление ${u.latest}`,
+    enabled: !u.preparingRecovery, click: () => installUpdate().catch((e) => notify(APP_NAME, e.message)) }];
   if (u?.status === 'available') {
     return [{ label: `Доступна версия ${u.latest}`, click: () => (u.canInstall ? updater.download().catch((e) => notify(APP_NAME, e.message)) : openUpdatePage()) }];
   }
@@ -2142,11 +2144,16 @@ function registerIpc() {
     if (!safe) throw new Error('Эту ссылку нельзя открыть');
     return shell.openExternal(safe);
   });
-  handle('update:check', () => updater.check());
+  handle('update:check', () => recoveryRun ? updater.state : updater.check());
   handle('geo:update', refreshGeo);
-  handle('update:download', () => updater.download());
+  handle('update:download', () => {
+    if (recoveryRun) throw new Error('Дождитесь сохранения комплекта восстановления.');
+    return updater.download();
+  });
   handle('update:install', installUpdate);
   handle('update:page', openUpdatePage);
+  handle('update:recovery', openUpdateRecovery);
+  handle('update:recovery:prepare', prepareFirstRecovery);
   handle('clipboard:read', () => clipboard.readText());
   handle('clipboard:write', (text) => clipboard.writeText(String(text)));
   handle('win:minimize', () => win.minimize());
@@ -2166,30 +2173,54 @@ function createUpdater() {
     offline: bundledGeo(),
     officialAssets: true,
   });
+  // 2.0.9 is the supported fallback on the first 2.1 release, before users
+  // have ever run the new updater. Downloading it is always opt-in.
+  if (updater.canInstall && app.getVersion() === '2.1.0') updater.set({ recoveryFallback: '2.0.9' });
   let lastStatus = updater.state.status;
+  let preparing = false;
   updater.on('state', (state) => {
-    if (state.status === lastStatus) {
+    if (state.status === lastStatus && !!state.preparingRecovery === preparing) {
       send('update', state); // прогресс загрузки — без пересылки всего состояния
       return;
     }
+    const statusChanged = lastStatus !== state.status;
     lastStatus = state.status;
-    if (state.status === 'available' && store.data.updateNotified !== state.latest) {
+    preparing = !!state.preparingRecovery;
+    if (statusChanged && state.status === 'available' && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
       try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
       try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
       catch { /* the release is still shown in Settings */ }
     }
-    if (state.status === 'ready') {
+    if (statusChanged && state.status === 'ready') {
       try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
       catch { /* a notification error must not turn a verified installer into a download error */ }
     }
     broadcast();
   });
   updater.cleanup();
+  if (updater.canInstall) {
+    recoveryInfo(updater.downloadDir, updater.state.current, updater.offline).then(async (kit) => {
+      if (!kit || !(await matchesInstaller(path.join(kit.directory, kit.file), kit.sha256))) return;
+      updater.set({ recoveryVersion: kit.version });
+      await pruneRecovery(updater.downloadDir, kit.version, updater.offline);
+    }).catch(() => {});
+  }
+}
+
+async function openUpdateRecovery() {
+  const kit = await recoveryInfo(updater.downloadDir, updater.state.current, updater.offline);
+  if (!kit || !(await matchesInstaller(path.join(kit.directory, kit.file), kit.sha256))) {
+    updater.set({ recoveryVersion: undefined });
+    throw new Error('Предыдущий установщик недоступен или изменился. Возьмите его со страницы релизов GitHub.');
+  }
+  const problem = await shell.openPath(kit.directory);
+  if (problem) throw new Error('Не удалось открыть папку восстановления Halo.');
+  return true;
 }
 
 function scheduledUpdateCheck() {
-  if (!store.data.settings.autoUpdateApp || process.env.HALO_SNAP) return;
+  if (!store.data.settings.autoUpdateApp || process.env.HALO_SNAP || recoveryRun) return;
   updater.check().catch(() => { /* ошибка видна в настройках */ });
 }
 
@@ -2207,8 +2238,49 @@ function installUpdate() {
   return installRun;
 }
 
+// Preparing a fallback or installing an update touches the same local kit.
+let recoveryRun = null;
+function stageRecovery(version) {
+  if (recoveryRun?.version === version) return recoveryRun.promise;
+  if (recoveryRun) return Promise.reject(new Error('Дождитесь сохранения другого установщика.'));
+  const task = { version };
+  recoveryRun = task;
+  updater.set({ preparingRecovery: true, recoveryProgress: undefined, error: undefined, diagnostic: undefined });
+  task.promise = prepareUpdateRecovery({
+    root: updater.downloadDir, repo: updater.repo, current: version, offline: updater.offline,
+    getFetch: networkFetch,
+    progress: (recoveryProgress) => updater.set({ recoveryProgress }),
+    saveSettings: (file) => serial(async () => {
+      if (quitting) throw new Error('Halo уже закрывается');
+      await fs.writeFile(file, JSON.stringify(store.data, null, 2), { mode: 0o600, flag: 'wx', flush: true });
+    }),
+  }).catch((error) => {
+    const suffix = typeof error?.safeMessage === 'string' ? ` ${error.safeMessage}` : '';
+    const message = `Не удалось сохранить прежний установщик и копию настроек. VPN не отключён.${suffix}`;
+    updater.set({ error: message, diagnostic: { phase: 'launch', code: 'RECOVERY_PREP_FAILED' } });
+    throw new Error(message);
+  }).finally(() => {
+    if (recoveryRun === task) recoveryRun = null;
+    updater.set({ preparingRecovery: false, recoveryProgress: undefined });
+  });
+  return task.promise;
+}
+
+async function prepareFirstRecovery() {
+  const version = updater.state.recoveryFallback;
+  if (!updater.canInstall || !version || quitting || installRun || updater.downloading || updater.checking) {
+    throw new Error('Комплект восстановления сейчас недоступен.');
+  }
+  const kit = await stageRecovery(version);
+  updater.set({ recoveryVersion: kit.version });
+  return true;
+}
+
 async function installUpdateNow() {
   if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
+  if (!updater.canInstall || quitting) throw new Error('Установка обновления сейчас недоступна');
+  await stageRecovery(updater.state.current);
+  if (quitting) throw new Error('Halo уже закрывается');
   const wasConnected = connected;
   let disconnected = false;
   quitting = true;

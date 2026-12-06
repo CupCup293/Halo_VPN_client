@@ -263,6 +263,10 @@ function updateProgress(u: UpdateState | null | undefined) {
 
 function updateHint(u: UpdateState | null | undefined) {
   if (!u) return 'Проверка обновлений недоступна';
+  if (u.preparingRecovery) {
+    const pct = typeof u.recoveryProgress === 'number' ? ` · ${Math.round(u.recoveryProgress * 100)}%` : '';
+    return `Сохраняем установщик для возврата и копию настроек${pct}. VPN пока не отключается.`;
+  }
   switch (u.status) {
     case 'checking':
       return 'Проверяем GitHub…';
@@ -273,7 +277,7 @@ function updateHint(u: UpdateState | null | undefined) {
     case 'downloading':
       return `Скачиваем ${u.latest}${u.progress ? ` · ${updateProgress(u)}%` : '…'}`;
     case 'ready':
-      return u.error || `Версия ${u.latest} скачана и проверена. Halo закроется, установит её и запустится снова`;
+      return u.error || `Версия ${u.latest} проверена. Перед установкой Halo сохранит прежнюю версию и копию настроек.`;
     case 'error':
       return u.error || 'Ошибка обновления';
     default:
@@ -294,7 +298,7 @@ function UpdateRow() {
     setBusy(false);
   };
   const newer = !!u?.latest && u.latest !== u.current && u.status !== 'latest';
-  const working = busy || u?.status === 'checking' || u?.status === 'downloading';
+  const working = busy || u?.preparingRecovery || u?.status === 'checking' || u?.status === 'downloading';
   const report = u?.diagnostic ? updateDiagnosticReport(u.diagnostic, u.current) : '';
   const copyUpdateReport = async () => {
     try {
@@ -309,7 +313,7 @@ function UpdateRow() {
       <Row title={`Halo ${state.version ?? u?.current ?? ''}`} hint={updateHint(u)}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           {u?.status === 'ready' && u.canInstall ? (
-            <button className="btn btn-accent sm" disabled={busy} onClick={() => act('update:install')}>
+            <button className="btn btn-accent sm" disabled={working} onClick={() => act('update:install')}>
               Установить и перезапустить
             </button>
           ) : newer && u?.canInstall ? (
@@ -321,11 +325,23 @@ function UpdateRow() {
               Страница релиза
             </button>
           ) : null}
+          {u?.diagnostic?.code === 'RECOVERY_PREP_FAILED' && (
+            <button className="btn sm" onClick={() => run('update:page')}>Страница релиза</button>
+          )}
           <button className="btn sm" disabled={working || u?.status === 'ready'} onClick={() => act('update:check')}>
             {u?.status === 'checking' ? <span className="spinner" /> : null} Проверить
           </button>
         </div>
       </Row>
+      {u?.recoveryVersion ? (
+        <Row title={`Возврат к Halo ${u.recoveryVersion}`} hint="Предыдущий установщик и копия настроек сохранены на этом компьютере">
+          <button className="btn sm" disabled={working} onClick={() => act('update:recovery')}>Открыть папку</button>
+        </Row>
+      ) : u?.recoveryFallback && (
+        <Row title={`Комплект для возврата к Halo ${u.recoveryFallback}`} hint="Скачает прежний установщик и сохранит копию текущих настроек; ничего не переустановит">
+          <button className="btn sm" disabled={working} onClick={() => act('update:recovery:prepare')}>Сохранить комплект</button>
+        </Row>
+      )}
       {report && (
         <Row title="Диагностика обновления Halo">
           <div className="col gap">
