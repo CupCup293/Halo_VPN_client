@@ -1,12 +1,15 @@
 // Серверы: список узлов подписки, поиск, проверка задержки, выбор узла.
 import { motion } from 'framer-motion';
 import { useMemo, useRef, useState } from 'react';
+import type { Node } from '../api';
 import { Flag, Icon, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 import { cleanName, countryCode, delayClass, protocolLabel, serverRegionFilters } from '../util';
 
 const AUTO = 'Авто · лучший';
 const FASTEST_KEY = 'halo:servers-fastest-first';
+const EMPTY_NODES: Node[] = [];
+const countries = new Intl.DisplayNames(['ru'], { type: 'region' });
 
 export function Servers() {
   const { state, run, delays, setDelays, currentNode, refreshProxies, toast } = useHalo();
@@ -22,20 +25,25 @@ export function Servers() {
   const [region, setRegion] = useState('all');
   const [testingOne, setTestingOne] = useState<string | null>(null);
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
-  const nodes = profile?.nodes || [];
+  const nodes = profile?.nodes || EMPTY_NODES;
+  const indexed = useMemo(() => nodes.map((node) => {
+    const country = countryCode(node.sourceName ?? node.name);
+    const iso = country === 'UK' ? 'GB' : country;
+    const label = /^[A-Z]{2}$/.test(iso) ? countries.of(iso) || '' : '';
+    const search = [node.name, node.type, node.server, country, iso, label].map((value) => value.toLocaleLowerCase('ru'));
+    return { node, country, search };
+  }), [nodes]);
 
   const { active: activeRegion, visible: regions } = useMemo(() => serverRegionFilters(nodes, region), [nodes, region]);
-
-  const list = nodes.filter((n) => {
-    if (activeRegion !== 'all' && countryCode(n.name) !== activeRegion) return false;
-    const s = q.trim().toLowerCase();
-    return !s || n.name.toLowerCase().includes(s) || n.type.toLowerCase().includes(s) || n.server.toLowerCase().includes(s) || countryCode(n.name).toLowerCase() === s;
-  });
-
-  if (fastestFirst) {
+  const query = q.trim().toLocaleLowerCase('ru');
+  const filtered = useMemo(() => indexed.filter(({ country, search }) =>
+    (activeRegion === 'all' || country === activeRegion) && (!query || search.some((value) => value.includes(query))))
+    .map(({ node }) => node), [indexed, activeRegion, query]);
+  const list = useMemo(() => {
+    if (!fastestFirst) return filtered;
     const rank = (name: string) => delays[name] > 0 ? delays[name] : delays[name] === 0 ? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER - 1;
-    list.sort((a, b) => rank(a.name) - rank(b.name));
-  }
+    return [...filtered].sort((a, b) => rank(a.name) - rank(b.name));
+  }, [filtered, fastestFirst, delays]);
 
   async function testAll() {
     setTesting(true);
@@ -116,7 +124,7 @@ export function Servers() {
           return (
             <motion.div key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} layout="position">
               <button type="button" className="node-select grow" onClick={() => select(n.name)} aria-pressed={active}>
-                <Flag name={n.name} active={active} />
+                <Flag name={n.sourceName ?? n.name} active={active} />
                 <span className="grow col">
                   <b className="ellipsis">{cleanName(n.name)}</b>
                   <span className="muted">{protocolLabel(n)}</span>

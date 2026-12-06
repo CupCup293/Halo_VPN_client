@@ -73,6 +73,7 @@ export interface Node {
   network?: string;
   reality?: boolean;
   sourceProfile?: string;
+  sourceName?: string;
 }
 
 export interface Profile {
@@ -87,6 +88,7 @@ export interface Profile {
   /** «Все подписки»: серверы всех подписок вместе. */
   merged?: boolean;
   sources?: number;
+  usageIncomplete?: boolean;
 }
 
 export interface AppRule {

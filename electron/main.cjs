@@ -107,13 +107,26 @@ function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
+const publicNodesCache = new WeakMap();
+function publicNodes(proxies) {
+  let nodes = publicNodesCache.get(proxies);
+  if (!nodes) {
+    nodes = proxies.map((proxy) => ({
+      name: proxy.name, type: proxy.type, server: proxy.server, network: proxy.network,
+      reality: Boolean(proxy['reality-opts']), sourceProfile: proxy.sourceProfile, sourceName: proxy.sourceName,
+    }));
+    publicNodesCache.set(proxies, nodes);
+  }
+  return nodes;
+}
+
 function publicState() {
   const d = store.data;
   const merged = mergedSubscription(d.profiles);
   return {
     profiles: [...d.profiles, ...(merged ? [merged] : [])].map(({ proxies, ...p }) => ({
       ...p,
-      nodes: proxies.map((x) => ({ name: x.name, type: x.type, server: x.server, network: x.network, reality: !!x['reality-opts'], sourceProfile: x.sourceProfile })),
+      nodes: publicNodes(proxies),
     })),
     activeProfileId: d.activeProfileId,
     proxyRevision,

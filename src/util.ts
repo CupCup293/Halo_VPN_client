@@ -66,10 +66,10 @@ export function countryCode(name: string): string {
 }
 
 /** Keep a selected country visible even when it drops out of the six most common. */
-export function serverRegionFilters(nodes: readonly { name: string }[], selected: string) {
+export function serverRegionFilters(nodes: readonly { name: string; sourceName?: string }[], selected: string) {
   const counts = new Map<string, number>();
-  for (const { name } of nodes) {
-    const code = countryCode(name);
+  for (const { name, sourceName } of nodes) {
+    const code = countryCode(sourceName ?? name);
     counts.set(code, (counts.get(code) || 0) + 1);
   }
   const ranked = [...counts].sort((a, b) => b[1] - a[1]);
