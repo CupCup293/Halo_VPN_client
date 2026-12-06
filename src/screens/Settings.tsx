@@ -136,7 +136,7 @@ export function Settings() {
             <Row title="Проверять обновления" hint="Раз в 6 часов на GitHub; при подключении — через VPN">
               <Toggle on={s.autoUpdateApp ?? true} onChange={(autoUpdateApp) => set({ autoUpdateApp })} />
             </Row>
-            <Row title="Ядро">
+            <Row title="Ядро" hint="Поставляется и обновляется вместе с Halo VPN">
               <span className="field">{state.coreVersion}</span>
             </Row>
           </Card>
@@ -375,7 +375,7 @@ function ServiceRow() {
     : !sv.running
       ? `Установлена, но не отвечает${sv.error ? `: ${sv.error}` : ''}`
       : sv.outdated
-        ? 'Работает, есть обновление (новое ядро или служба)'
+        ? 'Halo уже обновлён. Подтвердите обновление службы Windows, чтобы TUN запустил новое ядро'
         : 'Работает — TUN включается без прав администратора';
   return (
     <Row title="Служба Halo" hint={hint}>
@@ -393,7 +393,7 @@ function ServiceRow() {
         )}
         {(!sv.installed || !sv.running || sv.outdated) && (
           <button className="btn btn-accent sm" disabled={busy} onClick={() => act('service:install', 'Служба Halo установлена')}>
-            {busy ? 'Ждём Windows…' : sv.installed ? 'Переустановить' : 'Установить службу'}
+            {busy ? 'Ждём Windows…' : sv.outdated ? 'Обновить службу' : sv.installed ? 'Переустановить' : 'Установить службу'}
           </button>
         )}
       </div>

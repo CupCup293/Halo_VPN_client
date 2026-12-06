@@ -165,7 +165,7 @@ function ProfileCard({
   const { state, run, toast } = useHalo();
   const pool = p.merged ? state?.subscriptionPool : undefined;
   const winner = pool?.scores.find((score) => score.id === pool.selected);
-  const hasUsage = p.usage != null;
+  const hasUsage = p.usage != null && !p.usageIncomplete;
   const used = p.usage ? p.usage.upload + p.usage.download : 0;
   const total = p.usage?.total || 0;
   const left = total ? Math.max(0, total - used) : 0;
@@ -176,7 +176,7 @@ function ProfileCard({
 
   const countries = new Map<string, number>();
   for (const n of p.nodes) {
-    const c = countryCode(n.name);
+    const c = countryCode(n.sourceName ?? n.name);
     countries.set(c, (countries.get(c) || 0) + 1);
   }
   const byCount = [...countries.entries()].sort((a, b) => b[1] - a[1]);
@@ -254,7 +254,7 @@ function ProfileCard({
           {total > 0 && <motion.div className={`bar-fill ${pct > 90 ? 'warn' : ''}`} initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.9, ease: 'easeOut' }} />}
         </div>
         <div className="row-between sm-text muted">
-          <span>{!hasUsage ? 'Нет данных о трафике' : total ? `Использовано ${formatBytes(used)} из ${formatBytes(total)}` : 'Трафик без ограничений'}</span>
+          <span>{!hasUsage ? (p.usageIncomplete ? 'Не все подписки передают данные о трафике' : 'Нет данных о трафике') : total ? `Использовано ${formatBytes(used)} из ${formatBytes(total)}` : 'Трафик без ограничений'}</span>
           <span>{!hasUsage ? 'Срок неизвестен' : forever ? 'Без срока' : `До ${formatDate(p.usage!.expire)}`}</span>
         </div>
       </div>
