@@ -12,7 +12,7 @@ const EMPTY_NODES: Node[] = [];
 const countries = new Intl.DisplayNames(['ru'], { type: 'region' });
 
 export function Servers() {
-  const { state, run, delays, setDelays, currentNode, refreshProxies, toast } = useHalo();
+  const { state, run, delays, recordDelays, currentNode, refreshProxies, toast } = useHalo();
   const [q, setQ] = useState('');
   const [testing, setTesting] = useState(false);
   const [fastestFirst, setFastestFirst] = useState(() => {
@@ -49,7 +49,7 @@ export function Servers() {
     setTesting(true);
     const r = await run<Record<string, number> | null>('proxy:testAll');
     if (r && latestDelayScope.current === delayScope) {
-      setDelays((previous) => ({ ...previous, ...Object.fromEntries(nodes.map((n) => [n.name, r[n.name] || 0])) }));
+      // Results already arrive with their individual measurement times.
       const alive = nodes.filter((n) => r[n.name] > 0).length;
       if (!alive) toast('Ни один сервер не ответил за 5 с — проверьте интернет или подписку');
     }
@@ -59,7 +59,7 @@ export function Servers() {
   async function testOne(name: string) {
     setTestingOne(name);
     const d = await run<number | null>('proxy:test', name);
-    if (d != null && latestDelayScope.current === delayScope) setDelays((previous) => ({ ...previous, [name]: d }));
+    if (d != null && latestDelayScope.current === delayScope) recordDelays({ [name]: d });
     setTestingOne(null);
   }
 

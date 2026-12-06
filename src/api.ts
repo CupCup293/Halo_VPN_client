@@ -163,6 +163,9 @@ export interface GeoDiagnostic {
   code?: string;
 }
 
+// A null timestamp means the core only supplied a delay, not when it was measured.
+export type ProxyDelaySample = [name: string, delay: number, at: number | null];
+
 export interface State {
   profiles: Profile[];
   activeProfileId: string | null;
@@ -247,7 +250,7 @@ interface HaloBridge {
   onTraffic(cb: (t: Traffic) => void): () => void;
   onError(cb: (e: { message: string; code?: string }) => void): () => void;
   onLog(cb: (l: { t: number; line: string }) => void): () => void;
-  onDelay(cb: (d: { name: string; delay: number; profileId: string; connectedAt: number; proxyRevision?: number }) => void): () => void;
+  onDelay(cb: (d: { name: string; delay: number; profileId: string; connectedAt: number; proxyRevision?: number; checkedAt?: number }) => void): () => void;
   onUpdate?(cb: (u: UpdateState) => void): () => void;
 }
 

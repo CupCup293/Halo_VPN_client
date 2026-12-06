@@ -1,6 +1,6 @@
 // Общее состояние приложения: состояние главного процесса, трафик, уведомления.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { halo, type State, type Traffic, type UpdateState } from './api';
+import { halo, type State, type Traffic, type UpdateState, type ProxyDelaySample } from './api';
 
 const SCREENS = ['home', 'servers', 'rules', 'apps', 'profiles', 'connections', 'settings'] as const;
 export type Screen = (typeof SCREENS)[number];
@@ -22,7 +22,7 @@ interface Ctx {
   closeToast: (id: number) => void;
   run: <T>(channel: string, ...args: unknown[]) => Promise<T | undefined>;
   delays: Record<string, number>;
-  setDelays: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  recordDelays: (values: Record<string, number>) => void;
   currentNode: string | null;
   refreshProxies: () => void;
 }
@@ -30,7 +30,37 @@ interface Ctx {
 const HaloCtx = createContext<Ctx | null>(null);
 const HISTORY = 60;
 const EMPTY_DELAYS: Record<string, number> = {};
-const scopeFor = (profileId: string | null | undefined, connectedAt: number | undefined, revision?: number) => `${profileId ?? ''}:${connectedAt ?? 0}:${revision ?? 0}`;
+const scopeFor = (profileId: string | null | undefined, connectedAt: number | undefined, revision?: number) =>
+  JSON.stringify([profileId ?? null, connectedAt ?? 0, revision ?? 0]);
+
+type DelayCache = {
+  scope: string;
+  values: Record<string, number>;
+  times: Record<string, number>;
+};
+
+function applyDelaySamples(previous: DelayCache, scope: string, samples: Iterable<ProxyDelaySample>): DelayCache {
+  const values = previous.scope === scope ? previous.values : EMPTY_DELAYS;
+  const times = previous.scope === scope ? previous.times : EMPTY_DELAYS;
+  let nextValues = values;
+  let nextTimes = times;
+  for (const [name, delay, at] of samples) {
+    if (!Number.isFinite(delay) || delay < 0) continue;
+    const newest = Object.hasOwn(nextTimes, name) ? nextTimes[name] : undefined;
+    if (newest != null && (at == null || at < newest)) continue;
+    if (!Object.hasOwn(nextValues, name) || nextValues[name] !== delay) {
+      if (nextValues === values) nextValues = { ...values };
+      // A server name should always be an ordinary own key.
+      Object.defineProperty(nextValues, name, { value: delay, enumerable: true, writable: true, configurable: true });
+    }
+    if (at != null && newest !== at) {
+      if (nextTimes === times) nextTimes = { ...times };
+      Object.defineProperty(nextTimes, name, { value: at, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  if (previous.scope === scope && nextValues === values && nextTimes === times) return previous;
+  return { scope, values: nextValues, times: nextTimes };
+}
 
 export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
@@ -39,22 +69,21 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   const [screen, setScreen] = useState<Screen>(() => SCREENS.find((candidate) => location.hash === `#${candidate}`) ?? 'home');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const scope = scopeFor(state?.activeProfileId, state?.connectedAt, state?.proxyRevision);
-  const scopeRef = useRef(scope);
-  const requestId = useRef(0);
-  scopeRef.current = scope;
-  const [delayCache, setDelayCache] = useState({ scope, values: EMPTY_DELAYS });
-  const delays = delayCache.scope === scope ? delayCache.values : EMPTY_DELAYS;
-  const setScopedDelays = useCallback((forScope: string, update: React.SetStateAction<Record<string, number>>) => {
-    if (scopeRef.current !== forScope) return;
-    setDelayCache((previous) => {
-      const values = previous.scope === forScope ? previous.values : EMPTY_DELAYS;
-      return { scope: forScope, values: typeof update === 'function' ? update(values) : update };
-    });
+  const scopeRef = useRef<string | null>(null);
+  const proxyRead = useRef<{ scope: string; done: Promise<void> } | null>(null);
+  const [delayCache, setDelayCache] = useState<DelayCache>({ scope, values: EMPTY_DELAYS, times: EMPTY_DELAYS });
+  const delays = state?.connected && delayCache.scope === scope ? delayCache.values : EMPTY_DELAYS;
+  const applySamples = useCallback((forScope: string, samples: ProxyDelaySample[]) => {
+    if (scopeRef.current !== forScope || samples.length === 0) return;
+    setDelayCache((previous) => scopeRef.current === forScope ? applyDelaySamples(previous, forScope, samples) : previous);
   }, []);
-  const setDelays = useCallback((update: React.SetStateAction<Record<string, number>>) => {
-    setScopedDelays(scope, update);
-  }, [scope, setScopedDelays]);
-  const [currentNode, setCurrentNode] = useState<string | null>(null);
+  const recordDelays = useCallback((values: Record<string, number>) => {
+    const at = Date.now();
+    applySamples(scope, Object.entries(values).map(([name, delay]) => [name, delay, at]));
+  }, [scope, applySamples]);
+  const currentNode = state?.connected
+    ? state.mainExit ?? null
+    : state?.selectedNode && state.selectedNode !== 'Авто · лучший' ? state.selectedNode : null;
   const toastId = useRef(0);
 
   const closeToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
@@ -105,28 +134,39 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     [toast, actionForError],
   );
 
-  const refreshProxies = useCallback(async () => {
+  const refreshProxies = useCallback(() => {
     const forScope = scopeRef.current;
-    const id = ++requestId.current;
-    try {
-      const p = await halo.call<{ now: string; auto: string; all: Record<string, { history: { delay: number }[] }> } | null>('proxies:get');
-      if (scopeRef.current !== forScope || requestId.current !== id) return;
-      if (!p) return setCurrentNode(null);
-      setCurrentNode(p.now === 'Авто · лучший' ? p.auto : p.now);
-      const d: Record<string, number> = {};
-      for (const [name, info] of Object.entries(p.all)) {
-        // В истории ядра 0 — узел не ответил при последней проверке (таймаут).
-        const last = info.history?.at(-1);
-        if (last) d[name] = last.delay || 0;
-      }
-      setScopedDelays(forScope, (prev) => ({ ...prev, ...d }));
-    } catch {
-      /* ядро не запущено */
-    }
-  }, [setScopedDelays]);
+    if (forScope === null) return;
+    if (proxyRead.current?.scope === forScope) return proxyRead.current.done;
+    const done = Promise.resolve().then(() => halo.call<ProxyDelaySample[] | null>('proxies:get'))
+      .then((samples) => {
+        if (proxyRead.current?.done === done && samples) applySamples(forScope, samples);
+      })
+      .catch(() => { /* Preserve latest successful data on a transient controller error. */ })
+      .finally(() => { if (proxyRead.current?.done === done) proxyRead.current = null; });
+    proxyRead.current = { scope: forScope, done };
+    return done;
+  }, [applySamples]);
 
   useEffect(() => {
     let disposed = false;
+    let pendingDelay: ReturnType<typeof setTimeout> | null = null;
+    const queuedDelays = new Map<string, ProxyDelaySample>();
+    let queuedScope: string | null = null;
+    const syncScope = (next: State) => {
+      const currentScope = next.connected ? scopeFor(next.activeProfileId, next.connectedAt, next.proxyRevision) : null;
+      if (scopeRef.current === currentScope) return;
+      scopeRef.current = currentScope;
+      proxyRead.current = null;
+      queuedDelays.clear();
+      queuedScope = null;
+    };
+    const flushDelay = () => {
+      pendingDelay = null;
+      if (!disposed && queuedScope !== null) applySamples(queuedScope, [...queuedDelays.values()]);
+      queuedDelays.clear();
+      queuedScope = null;
+    };
     let receivedState = false;
     let initialized = false;
     let pendingUpdate: UpdateState | undefined;
@@ -136,9 +176,16 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         receivedState = true;
         initialized = true;
         pendingUpdate = undefined;
+        syncScope(next);
         setState(next);
       }),
-      halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt, d.proxyRevision), (prev) => ({ ...prev, [d.name]: d.delay }))),
+      halo.onDelay((d) => {
+        const forScope = scopeFor(d.profileId, d.connectedAt, d.proxyRevision);
+        if (disposed || scopeRef.current !== forScope) return;
+        queuedScope = forScope;
+        queuedDelays.set(d.name, [d.name, d.delay, d.checkedAt ?? Date.now()]);
+        if (pendingDelay === null) pendingDelay = setTimeout(flushDelay, 32);
+      }),
       halo.onTraffic((t) => {
         setTraffic(t);
         setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
@@ -155,6 +202,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     halo.call<State>('state:get').then((snapshot) => {
       if (!disposed && !receivedState) {
         initialized = true;
+        syncScope(snapshot);
         setState(pendingUpdate ? { ...snapshot, update: pendingUpdate } : snapshot);
         pendingUpdate = undefined;
       }
@@ -163,24 +211,26 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     });
     return () => {
       disposed = true;
+      scopeRef.current = null;
+      proxyRead.current = null;
+      if (pendingDelay !== null) clearTimeout(pendingDelay);
+      queuedDelays.clear();
       offs.forEach((f) => f());
     };
-  }, [toast, actionForError, setScopedDelays]);
+  }, [toast, actionForError, applySamples]);
 
   useEffect(() => {
     if (!state?.connected) {
       setTraffic({ up: 0, down: 0 });
       setHistory({ down: [], up: [] });
-      // До подключения показываем сервер, выбранный заранее («Авто · лучший» — как отсутствие выбора).
-      setCurrentNode(state?.selectedNode && state.selectedNode !== 'Авто · лучший' ? state.selectedNode : null);
       return;
     }
     refreshProxies();
     const t = setInterval(refreshProxies, 5000);
     return () => clearInterval(t);
-  }, [state?.connected, state?.selectedNode, state?.activeProfileId, state?.connectedAt, state?.proxyRevision, refreshProxies]);
+  }, [state?.connected, state?.activeProfileId, state?.connectedAt, state?.proxyRevision, refreshProxies]);
 
-  const value: Ctx = { state, traffic, history, screen, go: setScreen, toasts, toast, closeToast, run, delays, setDelays, currentNode, refreshProxies };
+  const value: Ctx = { state, traffic, history, screen, go: setScreen, toasts, toast, closeToast, run, delays, recordDelays, currentNode, refreshProxies };
   return <HaloCtx.Provider value={value}>{children}</HaloCtx.Provider>;
 }
 

@@ -104,7 +104,10 @@ export function installMock() {
           return state as T;
         case 'vpn:toggle':
           await new Promise((r) => setTimeout(r, 900));
-          set({ connected: !state.connected, connectedAt: Date.now() });
+          set({
+            connected: !state.connected, connectedAt: state.connected ? 0 : Date.now(),
+            mainExit: state.connected ? null : state.selectedNode || nodes[0][0],
+          });
           return undefined as T;
         case 'settings:set': {
           const p = args[0] as Partial<State['settings']>;
@@ -119,7 +122,10 @@ export function installMock() {
           set({ activeProfileId: args[0] as string, selectedNode: null });
           return undefined as T;
         case 'proxy:select':
-          set({ selectedNode: args[0] as string });
+          set({
+            selectedNode: args[0] as string,
+            mainExit: state.connected ? (args[0] === 'Авто · лучший' ? nodes[0][0] : args[0] as string) : null,
+          });
           return undefined as T;
         case 'update:check':
           await new Promise((r) => setTimeout(r, 600));
@@ -184,8 +190,12 @@ export function installMock() {
           return true as T;
         }
         case 'proxies:get':
-          return (state.connected ? { now: 'Авто · лучший', auto: nodes[0][0], all: Object.fromEntries(Object.entries(delays).map(([k, d]) => [k, { history: [{ delay: d }] }])) } : null) as T;
+          return (state.connected ? Object.entries(delays).map(([name, delay]) => [name, delay, null]) : null) as T;
         case 'proxy:testAll':
+          for (const [name, delay] of Object.entries(delays)) {
+            emit('delay', { name, delay, profileId: state.activeProfileId, connectedAt: state.connectedAt,
+              proxyRevision: state.proxyRevision, checkedAt: Date.now() });
+          }
           return delays as T;
         case 'check:services':
           await new Promise((r) => setTimeout(r, 1200));

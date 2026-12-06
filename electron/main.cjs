@@ -9,6 +9,7 @@ const { Core } = require('./core.cjs');
 const { startConnection, waitForLocalListeners, shutdownConnection } = require('./connection-start.cjs');
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
+const { createProxyReader } = require('./proxy-snapshot.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
 const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
@@ -75,6 +76,20 @@ let uplinks = {};
 let adapters = [];
 let appliedConfig;
 let proxyRevision = 0;
+let proxySelectionRevision = 0;
+let changingProxySelection = false;
+const readProxySnapshot = createProxyReader(() => {
+  if (!connected || !core.running || changingProxySelection) return null;
+  const profile = store.activeProfile;
+  return profile && {
+    key: JSON.stringify([connectedAt, profile.id, proxyRevision, proxySelectionRevision]),
+    nodes: profile.proxies,
+  };
+}, () => core.api('GET', '/proxies'), (selected) => {
+  if (currentNode === selected) return;
+  currentNode = selected;
+  broadcast();
+});
 let appliedProxySignature = null;
 let probePorts = {};
 let exitPorts = [];
@@ -190,6 +205,8 @@ async function selectNodeNow(name) {
   if (!profile) throw new Error('Сначала добавьте подписку');
   if (name !== AUTO && !profile.proxies.some((p) => p.name === name)) throw new Error('Сервер не найден в подписке');
   const previous = store.data.selectedNode;
+  changingProxySelection = true;
+  proxySelectionRevision++;
   store.data.selectedNode = { profileId: profile.id, name };
   try {
     if (core.running) {
@@ -201,6 +218,8 @@ async function selectNodeNow(name) {
     store.data.selectedNode = previous;
     if (core.running) await applyConfig().catch(() => {});
     throw error;
+  } finally {
+    changingProxySelection = false;
   }
   broadcast();
   if (core.running && name === AUTO && store.data.activeProfileId === MERGED) scanSubscriptions().catch(() => {});
@@ -1493,7 +1512,7 @@ function testAllDelays() {
         const delay = await nodeDelay(name);
         if (!current()) return;
         result[name] = delay;
-        send('delay', { name, delay, profileId, connectedAt: session, proxyRevision: revision });
+        send('delay', { name, delay, profileId, connectedAt: session, proxyRevision: revision, checkedAt: Date.now() });
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELAY_PARALLEL, names.length) }, worker));
@@ -1579,7 +1598,7 @@ function scanSubscriptions() {
       while (current() && next < nodes.length) {
         const { name } = nodes[next++];
         delays[name] = await nodeDelay(name);
-        if (current()) send('delay', { name, delay: delays[name], profileId: MERGED, connectedAt: session, proxyRevision: revision });
+        if (current()) send('delay', { name, delay: delays[name], profileId: MERGED, connectedAt: session, proxyRevision: revision, checkedAt: Date.now() });
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELAY_PARALLEL, nodes.length) }, worker));
@@ -1976,19 +1995,7 @@ function registerIpc() {
     }
     return { process: path.basename(p), name: path.basename(p, '.exe'), path: p, icon };
   });
-  handle('proxies:get', async () => {
-    if (!core.running) return null;
-    const profileId = store.data.activeProfileId;
-    const session = connectedAt;
-    const revision = proxyRevision;
-    const { proxies } = await core.api('GET', '/proxies');
-    if (!connected || connectedAt !== session || store.data.activeProfileId !== profileId || proxyRevision !== revision) return null;
-    const previous = currentNode;
-    currentNode = mainSelection(proxies);
-    if (previous !== currentNode) broadcast();
-    const all = Object.fromEntries(Object.entries(proxies).filter(([name]) => !name.startsWith(PROBE_GROUP_PREFIX)));
-    return { now: proxies[VPN]?.now === MAIN_RESERVE ? currentNode : proxies[VPN]?.now, auto: proxies[AUTO]?.now, all };
-  });
+  handle('proxies:get', readProxySnapshot);
   handle('proxy:select', (name) => selectNode(String(name)));
   handle('proxy:testAll', testAllDelays);
   handle('proxy:test', async (name) => {
