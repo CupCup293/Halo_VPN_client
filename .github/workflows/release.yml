@@ -43,7 +43,7 @@ jobs:
           cache: npm
       - run: npm ci
       # Ядро и списки блокировок нужны тесту стабильности (запускает настоящий mihomo).
-      - run: node scripts/fetch-resources.cjs --geo
+      - run: node scripts/fetch-resources.cjs --core-windows --geo
       # Служба собирается из исходника до тестов: тест запускает настоящую halo-service.exe.
       - run: node scripts/build-service.cjs --force
       - run: npm test

@@ -1,14 +1,36 @@
 // Ресурсы для сборки, которые не хранятся в git:
 //   --geo          resources/geo/GeoIP.dat, GeoSite.dat — базы runetfreedom, вшиваются в установщик (Halo работает без сети);
-//   --core-linux   resources/core-linux/mihomo — ядро для Linux (Windows-ядро лежит в resources/core/mihomo.exe).
-// Без флагов скачивает базы. Уже скачанные корректные файлы не перекачивает (флаг --force — перекачать).
+//   --core-linux, --core-windows — закреплённые сборки ядра для выпуска.
+// Без флагов скачивает базы. Флаг --force перезагружает запрошенные ресурсы.
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const zlib = require('node:zlib');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const { validateGeo, updateGeo, TARGET } = require('../electron/geo-update.cjs');
 
 const root = path.join(__dirname, '..');
-const MIHOMO_VERSION = 'v1.19.32';
+const MIHOMO_VERSION = 'v1.19.34';
+// Archive digests are published with the upstream release. Binary digests let us
+// reject stale local cores even when the expected file already exists.
+const CORES = {
+  linux: {
+    archive: `mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz`,
+    target: 'core-linux/mihomo',
+    archiveSha: '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06',
+    binarySha: '5b6644c487e5dffae86b0e0e9bb5cec445579a3a9d03977c09576fee2aeefc01',
+  },
+  windows: {
+    archive: `mihomo-windows-amd64-compatible-${MIHOMO_VERSION}.zip`,
+    target: 'core/mihomo.exe',
+    entry: 'mihomo-windows-amd64-compatible.exe',
+    archiveSha: 'cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79',
+    binarySha: '5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147',
+  },
+};
+const MAX_CORE = 128 * 1024 * 1024;
+const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 const args = new Set(process.argv.slice(2));
 const force = args.has('--force');
 
@@ -49,23 +71,58 @@ async function fetchGeo() {
   }
 }
 
-async function fetchLinuxCore() {
-  const dir = path.join(root, 'resources', 'core-linux');
-  const file = path.join(dir, 'mihomo');
-  if (!force && fs.existsSync(file)) {
-    console.log('core-linux: mihomo уже есть');
+function currentCore(file, expected) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() && stat.size <= MAX_CORE && sha256(fs.readFileSync(file)) === expected;
+  } catch {
+    return false;
+  }
+}
+
+function unpackCore(archive, spec) {
+  if (!spec.entry) return zlib.gunzipSync(archive, { maxOutputLength: MAX_CORE });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halo-mihomo-'));
+  try {
+    const file = path.join(dir, spec.archive);
+    fs.writeFileSync(file, archive, { flag: 'wx' });
+    // Read exactly the manifest entry; never unpack archive paths into resources.
+    return execFileSync('tar.exe', ['-xOf', file, spec.entry], {
+      maxBuffer: MAX_CORE, timeout: 30000, windowsHide: true,
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function fetchCore(platform) {
+  const spec = CORES[platform];
+  const file = path.join(root, 'resources', spec.target);
+  if (!force && currentCore(file, spec.binarySha)) {
+    console.log(`core-${platform}: ${MIHOMO_VERSION} уже проверен`);
     return;
   }
-  fs.mkdirSync(dir, { recursive: true });
-  const name = `mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz`;
-  console.log(`core-linux: скачиваю ${name}`);
-  const gz = await download([`https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${name}`]);
-  fs.writeFileSync(file, zlib.gunzipSync(gz), { mode: 0o755 });
-  fs.chmodSync(file, 0o755);
+  if (platform === 'windows' && process.platform !== 'win32') {
+    throw new Error('Для извлечения Windows-ядра запустите команду в Windows.');
+  }
+  console.log(`core-${platform}: скачиваю ${spec.archive}`);
+  const archive = await download([`https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${spec.archive}`]);
+  if (sha256(archive) !== spec.archiveSha) throw new Error(`Не совпадает SHA-256 архива ${spec.archive}`);
+  const bin = unpackCore(archive, spec);
+  if (sha256(bin) !== spec.binarySha) throw new Error(`Не совпадает SHA-256 ядра ${spec.target}`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const stage = `${file}.tmp-${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(stage, bin, { flag: 'wx', mode: 0o755 });
+    fs.renameSync(stage, file);
+  } finally {
+    fs.rmSync(stage, { force: true });
+  }
 }
 
 (async () => {
-  if (args.has('--core-linux')) await fetchLinuxCore();
+  if (args.has('--core-windows')) await fetchCore('windows');
+  if (args.has('--core-linux')) await fetchCore('linux');
   if (args.has('--geo') || ![...args].some((a) => a.startsWith('--') && a !== '--force')) await fetchGeo();
 })().catch((error) => {
   console.error(`fetch-resources: ${error.message}`);
