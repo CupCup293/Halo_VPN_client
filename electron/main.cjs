@@ -17,6 +17,7 @@ const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-polic
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
 const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./subscription-pool.cjs');
 const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
+const { NO_ROUTE_CHANGE, prepareRoutingChange, commitRoutingChange, createImportPreviews } = require('./routing-transactions.cjs');
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
 const bundledCoreVersion = require('./core-release.cjs');
@@ -106,7 +107,7 @@ let preferredSubscription = null;
 let trafficBaseline = new Map();
 let trafficDirty = false;
 let connectionRead = null;
-let importPreview = null;
+const importPreviews = createImportPreviews();
 let appNetworkQueue = Promise.resolve();
 const pendingAppConnections = new Set();
 const notified = new Map();
@@ -961,7 +962,7 @@ async function selectProfile(id) {
 
 const profileUpdates = new Map();
 
-async function updateProfile(id) {
+async function updateProfile(id, enqueue = (task) => task()) {
   const profile = store.data.profiles.find((x) => x.id === id);
   if (!profile) return;
   const { url } = profile;
@@ -970,42 +971,44 @@ async function updateProfile(id) {
   const run = { url };
   run.promise = (async () => {
     const data = await subFetch(url);
-    // A routing transaction can replace the stored objects while the request is in flight.
-    const current = store.data.profiles.find((x) => x.id === id && x.url === url);
-    if (!current || profileUpdates.get(id) !== run) return;
-    const patch = {
-      proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format,
-      supportUrl: data.supportUrl, updatedAt: Date.now(),
-    };
-    const previous = Object.fromEntries(Object.keys(patch).map((field) => [field, current[field]]));
-    const affectsLive = () => store.data.activeProfileId === id || store.data.activeProfileId === MERGED;
-    let persisted = false;
-    let reloading = false;
-    Object.assign(current, patch);
-    try {
-      store.save();
-      persisted = true;
-      if (affectsLive()) {
-        reloading = true;
-        await applyConfig();
-      }
-    } catch (error) {
-      const latest = store.data.profiles.find((item) => item.id === id && item.url === url);
-      const failures = [];
-      if (latest?.updatedAt === patch.updatedAt && profileUpdates.get(id) === run) {
-        Object.assign(latest, previous);
-        if (persisted) {
-          try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+    return enqueue(async () => {
+      // A routing transaction can replace the stored objects while the request is in flight.
+      const current = store.data.profiles.find((x) => x.id === id && x.url === url);
+      if (!current || profileUpdates.get(id) !== run) return;
+      const patch = {
+        proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format,
+        supportUrl: data.supportUrl, updatedAt: Date.now(),
+      };
+      const previous = Object.fromEntries(Object.keys(patch).map((field) => [field, current[field]]));
+      const affectsLive = () => store.data.activeProfileId === id || store.data.activeProfileId === MERGED;
+      let persisted = false;
+      let reloading = false;
+      Object.assign(current, patch);
+      try {
+        store.save();
+        persisted = true;
+        if (affectsLive()) {
+          reloading = true;
+          await applyConfig();
         }
-        if (reloading && affectsLive()) {
-          try { await applyConfig(); } catch (restoreError) { failures.push(restoreError.message); }
+      } catch (error) {
+        const latest = store.data.profiles.find((item) => item.id === id && item.url === url);
+        const failures = [];
+        if (latest?.updatedAt === patch.updatedAt && profileUpdates.get(id) === run) {
+          Object.assign(latest, previous);
+          if (persisted) {
+            try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+          }
+          if (reloading && affectsLive()) {
+            try { await applyConfig(); } catch (restoreError) { failures.push(restoreError.message); }
+          }
         }
+        broadcast();
+        const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+        throw new Error(`Обновление подписки не применено: ${error.message}${reason}`, { cause: error });
       }
       broadcast();
-      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
-      throw new Error(`Обновление подписки не применено: ${error.message}${reason}`, { cause: error });
-    }
-    broadcast();
+    });
   })().finally(() => {
     if (profileUpdates.get(id) === run) profileUpdates.delete(id);
   });
@@ -1014,6 +1017,13 @@ async function updateProfile(id) {
 }
 
 let autoProfilesRun = null;
+function refreshProfile(id) {
+  return updateProfile(id, (task) => serial(() => {
+    if (quitting) throw new Error('Halo завершает работу');
+    return task();
+  }));
+}
+
 async function autoUpdateProfiles() {
   if (autoProfilesRun) return autoProfilesRun;
   autoProfilesRun = (async () => {
@@ -1022,7 +1032,7 @@ async function autoUpdateProfiles() {
       if (quitting || !hours) break;
       const profile = store.data.profiles.find((p) => p.id === id);
       if (profile && Date.now() - (profile.updatedAt || 0) >= hours * 3600e3) {
-        await updateProfile(id).catch(() => {});
+        await refreshProfile(id).catch(() => {});
       }
     }
   })().finally(() => { autoProfilesRun = null; });
@@ -1034,7 +1044,7 @@ async function updateAllProfiles() {
   const failed = [];
   for (const p of [...store.data.profiles]) {
     try {
-      await updateProfile(p.id);
+      await refreshProfile(p.id);
     } catch (error) {
       failed.push(`«${p.name}»: ${error.message}`);
     }
@@ -1559,60 +1569,73 @@ function testAllDelays() {
 
 function routingTransaction(change) {
   return serial(async () => {
-    const previous = store.data;
-    const next = structuredClone(previous);
-    const result = change(next);
-    for (const oldRule of previous.appRules.filter((rule) => rule.killSwitch)) {
-      const same = next.appRules.find((rule) => rule.process.toLowerCase() === oldRule.process.toLowerCase()
-        && rule.path?.toLowerCase() === oldRule.path?.toLowerCase() && rule.action === 'vpn' && !rule.trustedWifi);
-      if (!same) throw new Error('Профиль меняет защищённое приложение. Сначала выключите его Kill Switch');
-      same.killSwitch = true;
-    }
-    if (connected) validateExitRules(next, next.settings);
-    const changes = previewChanges(previous, next);
+    const current = store.data;
+    const prepared = prepareRoutingChange(current, change, (previous, next) => {
+      for (const oldRule of previous.appRules.filter((rule) => rule.killSwitch)) {
+        const same = next.appRules.find((rule) => rule.process.toLowerCase() === oldRule.process.toLowerCase()
+          && rule.path?.toLowerCase() === oldRule.path?.toLowerCase() && rule.action === 'vpn' && !rule.trustedWifi);
+        if (!same) throw new Error('Профиль меняет защищённое приложение. Сначала выключите его Kill Switch');
+        same.killSwitch = true;
+      }
+      if (connected) validateExitRules(next, next.settings);
+    });
+    if (!prepared) return false;
+    const changes = previewChanges(current, prepared.draft);
     for (const item of changes) pendingAppConnections.add(item.process.toLowerCase());
-    store.data = next;
-    try {
-      if (connected) await assignProbePorts();
-      await refreshAppNetwork();
-      store.save();
-      broadcast();
-      return result ?? true;
-    } catch (error) {
-      store.data = previous;
-      if (connected) await assignProbePorts().catch(() => {});
-      await refreshAppNetwork().catch(() => {});
-      broadcast();
-      throw error;
-    }
+    return commitRoutingChange({
+      data: () => store.data,
+      prepared,
+      apply: async () => {
+        if (connected) await assignProbePorts();
+        await refreshAppNetwork();
+      },
+      save: () => store.save(),
+      announce: broadcast,
+    });
   });
+}
+
+function copyRoutingProfile(draft, id, manual) {
+  const profile = draft.routingProfiles.find((item) => item.id === id);
+  if (!profile) throw new Error('Профиль маршрутизации не найден');
+  draft.appRules = structuredClone(profile.rules);
+  draft.routingGroups = structuredClone(profile.groups);
+  draft.activeRoutingProfile = id;
+  draft.routingManual = manual;
 }
 
 function applyRoutingProfile(id, manual) {
-  return routingTransaction((draft) => {
-    const profile = draft.routingProfiles.find((item) => item.id === id);
-    if (!profile) throw new Error('Профиль маршрутизации не найден');
-    draft.appRules = structuredClone(profile.rules);
-    draft.routingGroups = structuredClone(profile.groups);
-    draft.activeRoutingProfile = id;
-    draft.routingManual = manual;
-  });
+  return routingTransaction((draft) => copyRoutingProfile(draft, id, manual));
 }
 
 async function refreshRoutingAutomation() {
-  const data = store.data;
-  const temporary = Object.entries(data.temporaryRoutes);
+  const temporary = Object.entries(store.data.temporaryRoutes);
   const time = Date.now();
   const untilClose = temporary.filter(([, route]) => !route.until);
   const processes = untilClose.length ? await runningProcesses().catch(() => null) : [];
-  const expired = temporary.filter(([process, route]) => route.until ? route.until <= time
-    : processes && !processes.some((item) => item.process.toLowerCase() === process)).map(([process]) => process);
-  if (expired.length) await routingTransaction((draft) => {
-    for (const process of expired) if (draft.temporaryRoutes[process] === data.temporaryRoutes[process]
-      || JSON.stringify(draft.temporaryRoutes[process]) === JSON.stringify(data.temporaryRoutes[process])) delete draft.temporaryRoutes[process];
+  const liveNames = processes && new Set(processes.map(({ process }) => process.toLowerCase()));
+  const expired = temporary.filter(([process, route]) => route.until ? route.until <= time : liveNames && !liveNames.has(process));
+  const suggested = automaticProfile(store.data, uplinks);
+  if (!expired.length && !(suggested?.mode === 'auto' && suggested.profileId !== store.data.activeRoutingProfile)) return;
+  await routingTransaction((draft) => {
+    let changed = false;
+    for (const [process, previous] of expired) {
+      const current = draft.temporaryRoutes[process];
+      // A replacement may look identical (same app and action until it
+      // exits). A new instance should never be removed by the old check.
+      if (current && (previous.instance ? current.instance === previous.instance
+        : !current.instance && current.action === previous.action && current.until === previous.until)) {
+        delete draft.temporaryRoutes[process];
+        changed = true;
+      }
+    }
+    const match = automaticProfile(draft, uplinks);
+    if (match?.mode === 'auto' && match.profileId !== draft.activeRoutingProfile) {
+      copyRoutingProfile(draft, match.profileId, false);
+      changed = true;
+    }
+    return changed ? undefined : NO_ROUTE_CHANGE;
   });
-  const match = automaticProfile(store.data, uplinks);
-  if (match?.mode === 'auto' && match.profileId !== store.data.activeRoutingProfile) await applyRoutingProfile(match.profileId, false);
 }
 
 function scanSubscriptions() {
@@ -1669,7 +1692,7 @@ function registerIpc() {
   handle('vpn:disconnect', disconnect);
   handle('settings:set', setSettings);
   handle('profile:add', (url, name) => addProfile(url, name));
-  handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : updateProfile(id)));
+  handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : refreshProfile(id)));
   handle('profile:updateAll', updateAllProfiles);
   handle('profile:scan', scanSubscriptions);
   handle('profile:remove', (id) => serial(async () => {
@@ -1773,7 +1796,9 @@ function registerIpc() {
     if (action && duration === 'process' && !(await runningProcesses()).some((item) => item.process.toLowerCase() === key)) throw new Error('Приложение должно быть запущено');
     return routingTransaction((draft) => {
       if (!draft.appRules.some((item) => item.process.toLowerCase() === key)) throw new Error('Правило не найдено');
-      if (action) draft.temporaryRoutes[key] = { action, until: duration === 'process' ? null : Date.now() + duration * 60000 };
+      if (action) draft.temporaryRoutes[key] = {
+        action, until: duration === 'process' ? null : Date.now() + duration * 60000, instance: crypto.randomUUID(),
+      };
       else delete draft.temporaryRoutes[key];
     });
   });
@@ -1792,13 +1817,13 @@ function registerIpc() {
   });
   handle('routing:import:preview', async () => {
     const { filePaths, canceled } = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Правила Halo', extensions: ['json'] }] });
-    if (canceled) return null;
+    if (canceled || !filePaths[0]) return null;
+    const token = importPreviews.begin();
     const file = filePaths[0];
     if ((await fs.stat(file)).size > 2 * 1024 * 1024) throw new Error('Файл маршрутизации слишком большой');
     const data = readExport(JSON.parse(await fs.readFile(file, 'utf8')));
-    const token = crypto.randomUUID();
-    importPreview = { data, token };
     const localAdapters = await currentAdapters();
+    importPreviews.publish(token, data);
     return {
       token, profiles: data.profiles.length, groups: data.groups.length, adapters: localAdapters,
       rules: data.rules.map((rule) => ({ ...rule, pathFound: availableExe(rule.path), adapterFound: localAdapters.some((item) => item.adapterId === rule.adapterId),
@@ -1806,34 +1831,40 @@ function registerIpc() {
     };
   });
   handle('routing:import:apply', async ({ token, mappings, skipped }) => {
-    if (importPreview?.token !== token) throw new Error('Откройте файл повторно');
-    const data = structuredClone(importPreview.data);
-    const devices = await currentAdapters();
-    const skip = new Set(skipped || []);
-    for (const rule of data.rules) {
-      if (skip.has(rule.process)) continue;
-      const mapping = mappings.find((item) => item.process === rule.process);
-      if (mapping?.path) {
-        if (!availableExe(mapping.path) || path.win32.basename(mapping.path).toLowerCase() !== rule.process.toLowerCase()) throw new Error('Выберите подходящий файл .exe');
-        rule.path = mapping.path;
-      } else if (!availableExe(rule.path)) delete rule.path;
-      if (mapping?.adapterId) {
-        if (!devices.some((item) => item.adapterId === mapping.adapterId && item.kind === rule.action)) throw new Error('Адаптер недоступен');
-        rule.adapterId = mapping.adapterId;
+    const preview = importPreviews.open(token);
+    const { data } = preview;
+    let committed = false;
+    try {
+      const devices = await currentAdapters();
+      const skip = new Set(skipped || []);
+      for (const rule of data.rules) {
+        if (skip.has(rule.process)) continue;
+        const mapping = mappings.find((item) => item.process === rule.process);
+        if (mapping?.path) {
+          if (!availableExe(mapping.path) || path.win32.basename(mapping.path).toLowerCase() !== rule.process.toLowerCase()) throw new Error('Выберите подходящий файл .exe');
+          rule.path = mapping.path;
+        } else if (!availableExe(rule.path)) delete rule.path;
+        if (mapping?.adapterId) {
+          if (!devices.some((item) => item.adapterId === mapping.adapterId && item.kind === rule.action)) throw new Error('Адаптер недоступен');
+          rule.adapterId = mapping.adapterId;
+        }
       }
+      const result = await routingTransaction((draft) => {
+        preview.assertCurrent();
+        const incoming = data.rules.filter((rule) => !skip.has(rule.process));
+        const groupMap = new Map(data.groups.map((group) => [group.id, crypto.randomUUID()]));
+        for (const group of data.groups) draft.routingGroups.push({ ...group, id: groupMap.get(group.id) });
+        const processes = new Set(incoming.map((rule) => rule.process.toLowerCase()));
+        draft.appRules = [...draft.appRules.filter((rule) => !processes.has(rule.process.toLowerCase())),
+          ...incoming.map((rule) => ({ ...rule, groupId: groupMap.get(rule.groupId) }))];
+        if (draft.routingProfiles.length + data.profiles.length > 50) throw new Error('Слишком много профилей');
+        for (const profile of data.profiles) draft.routingProfiles.push({ ...profile, id: crypto.randomUUID() });
+      });
+      committed = true;
+      return result;
+    } finally {
+      preview.finish(committed);
     }
-    const result = await routingTransaction((draft) => {
-      const incoming = data.rules.filter((rule) => !skip.has(rule.process));
-      const groupMap = new Map(data.groups.map((group) => [group.id, crypto.randomUUID()]));
-      for (const group of data.groups) draft.routingGroups.push({ ...group, id: groupMap.get(group.id) });
-      const processes = new Set(incoming.map((rule) => rule.process.toLowerCase()));
-      draft.appRules = [...draft.appRules.filter((rule) => !processes.has(rule.process.toLowerCase())),
-        ...incoming.map((rule) => ({ ...rule, groupId: groupMap.get(rule.groupId) }))];
-      if (draft.routingProfiles.length + data.profiles.length > 50) throw new Error('Слишком много профилей');
-      for (const profile of data.profiles) draft.routingProfiles.push({ ...profile, id: crypto.randomUUID() });
-    });
-    importPreview = null;
-    return result;
   });
   handle('apps:firewall:get', (process) => firewallStatus(store.data.appRules.find((rule) => rule.process === process)?.path));
   handle('apps:firewall:set', (appProcess, enable) => serial(async () => {
@@ -2060,14 +2091,22 @@ function registerIpc() {
       }),
     );
   });
-  handle('profile:rename', (id, name) => {
-    const p = store.data.profiles.find((x) => x.id === id);
-    if (p && String(name).trim()) {
-      p.name = String(name).trim().slice(0, 60);
+  handle('profile:rename', (id, name) => serial(() => {
+    const profile = store.data.profiles.find((item) => item.id === id);
+    if (!profile) throw new Error('Подписка не найдена');
+    const next = String(name ?? '').trim().slice(0, 60);
+    if (!next) throw new Error('Введите имя подписки');
+    if (profile.name === next) return;
+    const previous = profile.name;
+    profile.name = next;
+    try {
       store.save();
-      broadcast();
+    } catch (error) {
+      profile.name = previous;
+      throw new Error(`Не удалось переименовать подписку: ${error.message}`, { cause: error });
     }
-  });
+    broadcast();
+  }));
   handle('connections:get', readConnections);
   handle('connections:close', (session, id) => serial(() => closeConnection(session, id)));
   handle('check:services', checkServices);
