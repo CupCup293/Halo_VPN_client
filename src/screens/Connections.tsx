@@ -17,7 +17,16 @@ export function Connections() {
   const list = active?.list || [];
   const totals = active || { up: 0, down: 0 };
   const [q, setQ] = useState('');
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<{ id: string; scope: number | null } | null>(null);
+  const expandedId = expanded?.scope === scope ? expanded?.id : null;
+  const [closing, setClosing] = useState(false);
+
+  async function close(id: string | null) {
+    if (closing || stale || scope === null) return;
+    setClosing(true);
+    try { await run('connections:close', scope, id); }
+    finally { setClosing(false); }
+  }
 
   async function configure(c: Connection) {
     if (!c.process) {
@@ -27,7 +36,8 @@ export function Connections() {
     }
     const existing = state?.appRules.find((rule) => rule.process.toLowerCase() === c.process);
     if (!existing && !(await run('apps:rule', { process: c.process, name: c.metadata.process || c.process, path: c.metadata.processPath, action: 'rules' }))) return;
-    sessionStorage.setItem('halo:edit-rule', existing?.process || c.process);
+    try { sessionStorage.setItem('halo:edit-rule', existing?.process || c.process); }
+    catch { /* The Apps tab is still useful if session storage is disabled. */ }
     go('apps');
   }
 
@@ -35,14 +45,15 @@ export function Connections() {
     if (scope === null) return;
     let alive = true;
     let loading = false;
+    const bytes = (value: number) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
     const load = async () => {
       if (loading) return;
       loading = true;
       try {
         const r = await halo.call<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get');
         if (!alive) return;
-        setSnapshot({ scope, list: (r.connections || []).slice().sort((a, b) => b.download - a.download),
-          up: r.uploadTotal || 0, down: r.downloadTotal || 0 });
+        setSnapshot({ scope, list: (r.connections || []).slice().sort((a, b) => bytes(b.download) - bytes(a.download)),
+          up: bytes(r.uploadTotal), down: bytes(r.downloadTotal) });
         setFailedScope(null);
       } catch {
         if (alive) setFailedScope(scope);
@@ -72,7 +83,7 @@ export function Connections() {
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Хост или приложение" />
         </label>
         <span className="spacer" />
-        <button className="btn orange-text" onClick={() => run('connections:close', scope, null)} disabled={stale || !list.length}>
+        <button className="btn orange-text" onClick={() => close(null)} disabled={stale || closing || !list.length}>
           Закрыть все
         </button>
       </header>
@@ -92,6 +103,10 @@ export function Connections() {
       <div className="card list-card grow-card scroll">
         {!state?.connected ? (
           <div className="empty">Подключитесь, чтобы увидеть соединения.</div>
+        ) : !active ? (
+          <div className="empty" role="status">{stale ? 'Список пока недоступен.' : 'Загружаем соединения…'}</div>
+        ) : !shown.length ? (
+          <div className="empty">{list.length ? 'По этому запросу ничего не найдено.' : 'Нет активных соединений.'}</div>
         ) : (
           <table className="table">
             <thead>
@@ -108,11 +123,11 @@ export function Connections() {
               <AnimatePresence initial={false}>
                 {shown.map((c) => {
                   const chain = c.chains[0] || '';
-                  const blocked = chain === 'REJECT';
+                  const blocked = c.observation?.kind === 'block' || chain.startsWith('REJECT');
                   return (
                     <motion.tr key={c.id} initial={{ opacity: 0, backgroundColor: 'rgba(123,147,255,0.12)' }} animate={{ opacity: 1, backgroundColor: 'rgba(0,0,0,0)' }} exit={{ opacity: 0 }} transition={{ duration: 0.6 }}>
                       <td>
-                        <button className="btn sm" title={c.metadata.processPath || 'Настроить приложение'} onClick={() => configure(c)}>
+                        <button className="btn sm" title={c.metadata.processPath || 'Настроить приложение'} disabled={stale} onClick={() => configure(c)}>
                           {c.process || c.metadata.process || 'Выбрать .exe'}
                         </button>
                       </td>
@@ -121,16 +136,16 @@ export function Connections() {
                       <td className={blocked ? 'orange' : chain === 'DIRECT' ? '' : 'accent'}>
                         {c.observation ? (
                           <div className="col">
-                            <button className="btn sm" aria-expanded={expanded === c.id} title="Почему этот маршрут?" onClick={() => setExpanded(expanded === c.id ? null : c.id)}>{routeLabel(c.observation)}</button>
-                            {expanded === c.id && <RouteDetails route={c.observation} />}
+                            <button className="btn sm" aria-expanded={expandedId === c.id} title="Почему этот маршрут?" onClick={() => setExpanded(expandedId === c.id ? null : { id: c.id, scope })}>{routeLabel(c.observation)}</button>
+                            {expandedId === c.id && <RouteDetails route={c.observation} />}
                           </div>
                         ) : blocked ? 'Заблокировано' : chain === 'DIRECT' ? 'Напрямую' : cleanName(chain)}
                       </td>
                       <td className="mono" style={{ textAlign: 'right' }}>
-                        {formatBytes(c.download)}
+                        {Number.isSafeInteger(c.download) && c.download >= 0 ? formatBytes(c.download) : '—'}
                       </td>
                       <td>
-                        <button className="icon-btn" title="Закрыть" disabled={stale} onClick={() => run('connections:close', scope, c.id)}>
+                        <button className="icon-btn" title="Закрыть" disabled={stale || closing} onClick={() => close(c.id)}>
                           <Icon name="x" size={13} />
                         </button>
                       </td>
