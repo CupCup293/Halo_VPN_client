@@ -294,8 +294,9 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .brand-sub { color: var(--accent); font-weight: 700; }
 
 /* Обновление Halo в настройках */
-.update-progress { height: 4px; margin: 0 18px 12px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.update-progress { height: 4px; margin: 8px 18px 12px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
 .update-progress > div { height: 100%; background: var(--accent, #8c9cff); transition: width 0.25s ease; }
+.logs-jump { margin-top: 8px; align-self: flex-start; }
 .update-notes { margin: 0 18px 14px; font-size: 13px; }
 .update-notes summary { cursor: pointer; color: var(--muted, #8d909a); }
 .update-notes pre { margin-top: 8px; white-space: pre-wrap; font-family: inherit; max-height: 220px; overflow: auto; }

@@ -12,6 +12,16 @@ export function Settings() {
   if (!state) return null;
   const s = state.settings;
   const set = (p: object) => run('settings:set', p);
+  const handleFieldKey = (event: React.KeyboardEvent<HTMLInputElement>, reset: () => void) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.currentTarget.blur();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      reset();
+    }
+  };
   const windows = (state.platform ?? 'win32') === 'win32';
   const geoHint = state.geo?.waitingReconnect ? 'Переподключите VPN, чтобы применить геобазы.' : 'Загрузите геобазы отдельно ниже.';
   const geoReport = state.geo?.diagnostic ? geoDiagnosticReport(state.geo.diagnostic, state.version ?? "—", state.geo.version) : '';
@@ -51,11 +61,15 @@ export function Settings() {
                 className="field mono"
                 style={{ width: 90 }}
                 value={port ?? String(s.mixedPort)}
-                onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
+                inputMode="numeric"
+                aria-label="Смешанный порт"
+                onChange={(e) => setPort(e.target.value)}
+                onKeyDown={(e) => handleFieldKey(e, () => setPort(null))}
                 onBlur={() => {
-                  const n = Number(port);
                   if (port !== null) {
-                    if (n < 1024 || n > 65535) toast('Порт должен быть от 1024 до 65535');
+                    const value = port.trim();
+                    const n = Number(value);
+                    if (!/^\d+$/.test(value) || n < 1024 || n > 65535) toast('Порт должен быть целым числом от 1024 до 65535');
                     else if (n !== s.mixedPort) set({ mixedPort: n });
                   }
                   setPort(null);
@@ -91,7 +105,9 @@ export function Settings() {
                 value={doh ?? s.doh}
                 disabled={state.geo?.unavailable}
                 title={state.geo?.unavailable ? geoHint : undefined}
+                aria-label="DoH для заблокированных"
                 onChange={(e) => setDoh(e.target.value)}
+                onKeyDown={(e) => handleFieldKey(e, () => setDoh(null))}
                 onBlur={() => {
                   const input = doh?.trim();
                   if (input !== undefined && input !== s.doh) set({ doh: input });
@@ -178,8 +194,17 @@ function CoreLogs() {
   const [lines, setLines] = useState<{ t: number; line: string }[]>([]);
   const [historyFailed, setHistoryFailed] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const followTail = useRef(true);
+  const [following, setFollowing] = useState(true);
+  const jumpToLatest = () => {
+    followTail.current = true;
+    setFollowing(true);
+    box.current?.scrollTo({ top: box.current.scrollHeight });
+  };
   useEffect(() => {
     if (!open) return;
+    followTail.current = true;
+    setFollowing(true);
     let closed = false;
     let pending: { t: number; line: string }[] | null = [];
     setHistoryFailed(false);
@@ -205,7 +230,7 @@ function CoreLogs() {
     return () => { closed = true; off(); };
   }, [open]);
   useEffect(() => {
-    box.current?.scrollTo({ top: box.current.scrollHeight });
+    if (followTail.current) box.current?.scrollTo({ top: box.current.scrollHeight });
   }, [lines]);
   const clean = (line: string) => line.replace(/^time="[^"]+"\s*/, '').replace(/^level=/, '');
   return (
@@ -217,13 +242,23 @@ function CoreLogs() {
         </button>
       </div>
       <Collapse open={open}>
-        <div className="card logs" ref={box}>
+        <div className="card logs" ref={box} onScroll={({ currentTarget }) => {
+          const atEnd = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 16;
+          followTail.current = atEnd;
+          setFollowing(atEnd);
+        }}>
           {historyFailed && <div className="muted">Не удалось загрузить предыдущие записи. Новые появятся здесь.</div>}
           {lines.length ? lines.map((l, i) => <div key={i} className={/level=(error|fatal)/.test(l.line) ? 'orange' : /level=warn/.test(l.line) ? 'accent' : ''}>{clean(l.line)}</div>) : !historyFailed && <span className="muted">Пусто — ядро ещё не запускалось</span>}
         </div>
+        {!following && <button className="btn sm logs-jump" onClick={jumpToLatest}>К последним записям</button>}
       </Collapse>
     </div>
   );
+}
+
+function updateProgress(u: UpdateState | null | undefined) {
+  const ratio = u?.progress;
+  return typeof ratio === 'number' && Number.isFinite(ratio) ? Math.min(100, Math.max(0, Math.round(ratio * 100))) : 0;
 }
 
 function updateHint(u: UpdateState | null | undefined) {
@@ -236,7 +271,7 @@ function updateHint(u: UpdateState | null | undefined) {
     case 'available':
       return u.canInstall ? `Доступна версия ${u.latest}` : `Доступна версия ${u.latest} — скачайте её со страницы релиза`;
     case 'downloading':
-      return `Скачиваем ${u.latest}${u.progress ? ` · ${Math.round(u.progress * 100)}%` : '…'}`;
+      return `Скачиваем ${u.latest}${u.progress ? ` · ${updateProgress(u)}%` : '…'}`;
     case 'ready':
       return u.error || `Версия ${u.latest} скачана и проверена. Halo закроется, установит её и запустится снова`;
     case 'error':
@@ -300,8 +335,9 @@ function UpdateRow() {
         </Row>
       )}
       {u?.status === 'downloading' && (
-        <div className="update-progress">
-          <div style={{ width: `${Math.round((u.progress || 0) * 100)}%` }} />
+        <div className="update-progress" role="progressbar" aria-label="Загрузка обновления Halo"
+          aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateProgress(u)}>
+          <div style={{ width: `${updateProgress(u)}%` }} />
         </div>
       )}
       {newer && u?.notes && (
