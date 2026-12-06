@@ -1,6 +1,6 @@
 // Серверы: список узлов подписки, поиск, проверка задержки, выбор узла.
 import { motion } from 'framer-motion';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Flag, Icon, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 import { cleanName, countryCode, delayClass, protocolLabel, serverRegionFilters } from '../util';
@@ -12,7 +12,13 @@ export function Servers() {
   const { state, run, delays, setDelays, currentNode, refreshProxies, toast } = useHalo();
   const [q, setQ] = useState('');
   const [testing, setTesting] = useState(false);
-  const [fastestFirst, setFastestFirst] = useState(() => localStorage.getItem(FASTEST_KEY) === 'true');
+  const [fastestFirst, setFastestFirst] = useState(() => {
+    try { return localStorage.getItem(FASTEST_KEY) === 'true'; }
+    catch { return false; }
+  });
+  const delayScope = JSON.stringify([state?.activeProfileId, state?.connectedAt, state?.proxyRevision]);
+  const latestDelayScope = useRef(delayScope);
+  latestDelayScope.current = delayScope;
   const [region, setRegion] = useState('all');
   const [testingOne, setTestingOne] = useState<string | null>(null);
   const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
@@ -34,7 +40,7 @@ export function Servers() {
   async function testAll() {
     setTesting(true);
     const r = await run<Record<string, number> | null>('proxy:testAll');
-    if (r) {
+    if (r && latestDelayScope.current === delayScope) {
       setDelays((previous) => ({ ...previous, ...Object.fromEntries(nodes.map((n) => [n.name, r[n.name] || 0])) }));
       const alive = nodes.filter((n) => r[n.name] > 0).length;
       if (!alive) toast('Ни один сервер не ответил за 5 с — проверьте интернет или подписку');
@@ -44,8 +50,8 @@ export function Servers() {
 
   async function testOne(name: string) {
     setTestingOne(name);
-    const d = await run<number>('proxy:test', name);
-    if (d !== undefined) setDelays((previous) => ({ ...previous, [name]: d }));
+    const d = await run<number | null>('proxy:test', name);
+    if (d != null && latestDelayScope.current === delayScope) setDelays((previous) => ({ ...previous, [name]: d }));
     setTestingOne(null);
   }
 
@@ -90,8 +96,10 @@ export function Servers() {
         ))}
         <span className="spacer" />
         <button className={`chip ${fastestFirst ? 'on' : ''}`} aria-pressed={fastestFirst} onClick={() => {
-          localStorage.setItem(FASTEST_KEY, String(!fastestFirst));
-          setFastestFirst(!fastestFirst);
+          const next = !fastestFirst;
+          setFastestFirst(next);
+          try { localStorage.setItem(FASTEST_KEY, String(next)); }
+          catch { /* Sorting remains available for the current session. */ }
         }}>
           Сначала быстрые
         </button>
@@ -106,33 +114,28 @@ export function Servers() {
           const active = n.name === currentNode;
           const d = delays[n.name];
           return (
-            <motion.button key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} whileHover={{ y: -2 }} whileTap={{ scale: 0.98 }} onClick={() => select(n.name)} layout="position">
-              <Flag name={n.name} active={active} />
-              <div className="grow col">
-                <b className="ellipsis">{cleanName(n.name)}</b>
-                <span className="muted">{protocolLabel(n)}</span>
-              </div>
-              <motion.span
-                key={`${d}-${testingOne === n.name}`}
+            <motion.div key={n.name} className={`node ${active ? 'active' : ''}`} variants={itemVariants} layout="position">
+              <button type="button" className="node-select grow" onClick={() => select(n.name)} aria-pressed={active}>
+                <Flag name={n.name} active={active} />
+                <span className="grow col">
+                  <b className="ellipsis">{cleanName(n.name)}</b>
+                  <span className="muted">{protocolLabel(n)}</span>
+                </span>
+                {active && <Icon name="check" size={20} className="accent" />}
+              </button>
+              <button type="button"
                 className={`mono delay-btn ${d === 0 ? 'orange' : delayClass(d)}`}
-                initial={{ opacity: 0, scale: 0.8 }}
-                animate={{ opacity: 1, scale: 1 }}
                 title={d === 0 ? 'Сервер не ответил за 5 секунд. Нажмите, чтобы проверить ещё раз' : 'Проверить этот узел'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (testing || testingOne !== null) return;
-                  if (state?.connected) testOne(n.name);
+                aria-label={`Проверить задержку: ${n.name}`}
+                disabled={testing || testingOne !== null}
+                onClick={() => {
+                  if (state?.connected) void testOne(n.name);
                   else toast('Подключитесь, чтобы проверить задержку');
                 }}
               >
                 {testingOne === n.name ? <span className="spinner" /> : d === 0 ? 'таймаут' : d ? `${d} мс` : '—'}
-              </motion.span>
-              {active && (
-                <motion.span initial={{ scale: 0 }} animate={{ scale: 1 }} className="accent">
-                  <Icon name="check" size={20} />
-                </motion.span>
-              )}
-            </motion.button>
+              </button>
+            </motion.div>
           );
         })}
       </motion.div>

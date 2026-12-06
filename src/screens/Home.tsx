@@ -23,21 +23,35 @@ interface ServiceResult {
   name: string;
   ok: boolean;
   ms: number | null;
-  route?: 'vpn' | 'direct';
+  route?: 'vpn' | 'direct' | 'block';
+  status?: number;
 }
 
 export function Home() {
   const { state, run, traffic, history, currentNode, delays, go, toast, refreshProxies } = useHalo();
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
-  const [services, setServices] = useState<ServiceResult[] | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [speed, setSpeed] = useState<number | null>(null);
-  const [speedBusy, setSpeedBusy] = useState(false);
+  type ScopedCheck<T> = { scope: string; value?: T; pending: boolean };
+  const [serviceCheck, setServiceCheck] = useState<ScopedCheck<ServiceResult[]> | null>(null);
+  const [speedCheck, setSpeedCheck] = useState<ScopedCheck<number> | null>(null);
+  const serviceRun = useRef(0);
+  const speedRun = useRef(0);
   type IpResult = { direct: IpInfo | null; vpn: IpInfo | null };
   const ipScope = state?.connected ? JSON.stringify([state.connectedAt, state.activeProfileId, currentNode, state.settings.mode]) : null;
   const [ipState, setIpState] = useState<{ scope: string; result?: IpResult; busy: boolean } | null>(null);
   const ipRequest = useRef(0);
+  const diagnosticScope = useRef(ipScope);
+  if (diagnosticScope.current !== ipScope) {
+    diagnosticScope.current = ipScope;
+    serviceRun.current++;
+    speedRun.current++;
+  }
+  const currentServices = serviceCheck?.scope === ipScope ? serviceCheck : null;
+  const currentSpeed = speedCheck?.scope === ipScope ? speedCheck : null;
+  const services = currentServices?.value;
+  const checking = !!currentServices?.pending;
+  const speed = currentSpeed?.value ?? null;
+  const speedBusy = !!currentSpeed?.pending;
   const ip = ipScope && ipState?.scope === ipScope ? ipState.result : undefined;
   const ipBusy = !!(ipScope && ipState?.scope === ipScope && ipState.busy);
 
@@ -49,6 +63,8 @@ export function Home() {
   // IP меняется и при переключении узла без отключения.
   useEffect(() => {
     if (!ipScope) return;
+    setServiceCheck(null);
+    setSpeedCheck(null);
     const t = setTimeout(checkIp, 1500);
     return () => { clearTimeout(t); ipRequest.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -81,21 +97,19 @@ export function Home() {
   }
 
   async function checkAll() {
-    if (!state?.connected) return toast('Подключитесь, чтобы проверить сервисы');
-    setChecking(true);
-    setServices(null);
-    const r = await run<ServiceResult[]>('check:services');
-    if (r) setServices(r);
-    setChecking(false);
+    if (!ipScope) return toast('Подключитесь, чтобы проверить сервисы');
+    const request = ++serviceRun.current;
+    setServiceCheck({ scope: ipScope, pending: true });
+    const result = await run<ServiceResult[]>('check:services');
+    if (request === serviceRun.current) setServiceCheck({ scope: ipScope, value: result, pending: false });
   }
 
   async function testSpeed() {
-    if (!state?.connected) return toast('Подключитесь, чтобы проверить скорость');
-    setSpeed(null);
-    setSpeedBusy(true);
-    const r = await run<{ mbps: number }>('check:speed');
-    if (r) setSpeed(r.mbps);
-    setSpeedBusy(false);
+    if (!ipScope) return toast('Подключитесь, чтобы проверить скорость');
+    const request = ++speedRun.current;
+    setSpeedCheck({ scope: ipScope, pending: true });
+    const result = await run<{ mbps: number }>('check:speed');
+    if (request === speedRun.current) setSpeedCheck({ scope: ipScope, value: result?.mbps, pending: false });
   }
 
   async function select(name: string) {
@@ -212,7 +226,7 @@ export function Home() {
                   <span className={`dot ${x.ok === undefined ? '' : x.ok ? (x.route === 'direct' ? 'white' : 'blue') : 'orange'}`} />
                   <span className="grow">{x.name}</span>
                   <span className={`mono ${x.ok === false ? 'orange' : 'muted'}`}>
-                    {x.ok === undefined ? '—' : !x.ok ? 'нет доступа' : x.route === 'direct' ? 'напрямую' : `${x.ms} мс`}
+                    {x.ok === undefined ? '—' : !x.ok ? (x.route === 'block' ? 'заблокирован' : x.status ? `HTTP ${x.status}` : 'нет доступа') : x.route === 'direct' ? 'напрямую' : `${x.ms} мс`}
                   </span>
                 </motion.div>
               ))}

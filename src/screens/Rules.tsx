@@ -8,6 +8,7 @@ import { useHalo } from '../store';
 interface SiteResult {
   host: string;
   ok: boolean;
+  status?: number;
   ms: number | null;
   rule: string | null;
   route: 'vpn' | 'direct' | 'block' | null;
@@ -30,13 +31,23 @@ function cleanDomain(input: string): string {
 }
 
 export function Rules() {
-  const { state, run } = useHalo();
+  const { state, run, currentNode } = useHalo();
   const [site, setSite] = useState('');
   const [rules, setRules] = useState<CoreRule[] | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [result, setResult] = useState<SiteResult | null>(null);
+  const scope = state?.connected
+    ? JSON.stringify([state.connectedAt, state.activeProfileId, currentNode, state.settings.mode, state.userSites, state.settings.categories])
+    : null;
+  const [siteCheck, setSiteCheck] = useState<{ scope: string | null; pending: boolean; result?: SiteResult } | null>(null);
+  const scopeRef = useRef(scope);
+  const matchingCheck = siteCheck?.scope === scope ? siteCheck : null;
+  const checking = !!matchingCheck?.pending;
+  const result = matchingCheck?.result;
   const checkRevision = useRef(0);
   const inputRevision = useRef(0);
+  if (scopeRef.current !== scope) {
+    scopeRef.current = scope;
+    checkRevision.current++;
+  }
 
   useEffect(() => {
     if (!state?.connected) return setRules(null);
@@ -47,6 +58,8 @@ export function Rules() {
       .catch(() => { if (active) setRules(null); });
     return () => { active = false; };
   }, [state?.connected, state?.connectedAt, state?.settings, state?.appRules, state?.userSites]);
+
+  useEffect(() => { setSiteCheck(null); }, [scope]);
 
   if (!state) return null;
   const s = state.settings;
@@ -68,20 +81,17 @@ export function Rules() {
     inputRevision.current++;
     checkRevision.current++;
     setSite(value);
-    setChecking(false);
-    setResult(null);
+    setSiteCheck(null);
   }
 
   async function check() {
     const domain = cleanDomain(site);
     if (!domain.includes('.')) return;
     const revision = ++checkRevision.current;
-    setChecking(true);
-    setResult(null);
+    setSiteCheck({ scope, pending: true });
     const r = await run<SiteResult>('check:site', domain);
     if (revision !== checkRevision.current) return;
-    if (r) setResult(r);
-    setChecking(false);
+    setSiteCheck({ scope, pending: false, result: r });
   }
 
   return (
@@ -140,7 +150,7 @@ export function Rules() {
                 {result.route === 'vpn' ? `идёт через VPN${result.node ? ` (${result.node})` : ''}` : result.route === 'direct' ? 'идёт напрямую' : result.route === 'block' ? 'заблокирован правилом' : 'маршрут не определён'}
                 {result.rule ? ` · правило ${result.rule}` : ''}
               </span>
-              <span className={result.ok ? 'muted' : 'orange'}>{result.ok ? `открылся за ${result.ms} мс` : 'не открылся'}</span>
+              <span className={result.ok ? 'muted' : 'orange'}>{result.ok ? `открылся за ${result.ms} мс` : result.status ? `HTTP ${result.status}` : 'не открылся'}</span>
               <span className="spacer" />
               {result.route !== 'vpn' && (
                 <button className="btn btn-accent sm" onClick={() => addSite('vpn', result.host)}>
@@ -159,7 +169,7 @@ export function Rules() {
           <AnimatePresence>
             {state.userSites.map((x) => (
               <motion.span key={x.domain} className={`chip ${x.action === 'vpn' ? 'blue' : ''}`} initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }} layout="position">
-                {x.domain} · {x.action === 'vpn' ? 'VPN' : 'напрямую'}
+                {x.domain} · {x.action === 'vpn' ? 'VPN' : x.action === 'block' ? 'заблокирован' : 'напрямую'}
                 <button className="icon-btn" onClick={() => run('sites:change', { domain: x.domain, action: null })}>
                   <Icon name="x" size={12} />
                 </button>

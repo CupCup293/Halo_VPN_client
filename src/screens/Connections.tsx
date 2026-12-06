@@ -11,6 +11,8 @@ export function Connections() {
   const { state, run, history, go, toast } = useHalo();
   const scope = state?.connected ? state.connectedAt : null;
   const [snapshot, setSnapshot] = useState<{ scope: number; list: Connection[]; up: number; down: number } | null>(null);
+  const [failedScope, setFailedScope] = useState<number | null>(null);
+  const stale = scope !== null && failedScope === scope;
   const active = snapshot && snapshot.scope === scope ? snapshot : null;
   const list = active?.list || [];
   const totals = active || { up: 0, down: 0 };
@@ -32,12 +34,20 @@ export function Connections() {
   useEffect(() => {
     if (scope === null) return;
     let alive = true;
+    let loading = false;
     const load = async () => {
-      // Опрос раз в 1,5 с: ошибки (ядро перезапускается) не показываем — иначе посыплются одинаковые уведомления.
-      const r = await halo.call<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get').catch(() => null);
-      if (alive && r) {
+      if (loading) return;
+      loading = true;
+      try {
+        const r = await halo.call<{ connections: Connection[]; uploadTotal: number; downloadTotal: number }>('connections:get');
+        if (!alive) return;
         setSnapshot({ scope, list: (r.connections || []).slice().sort((a, b) => b.download - a.download),
           up: r.uploadTotal || 0, down: r.downloadTotal || 0 });
+        setFailedScope(null);
+      } catch {
+        if (alive) setFailedScope(scope);
+      } finally {
+        loading = false;
       }
     };
     load();
@@ -62,10 +72,12 @@ export function Connections() {
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Хост или приложение" />
         </label>
         <span className="spacer" />
-        <button className="btn orange-text" onClick={() => run('connections:close')} disabled={!list.length}>
+        <button className="btn orange-text" onClick={() => run('connections:close')} disabled={stale || !list.length}>
           Закрыть все
         </button>
       </header>
+
+      {stale && <div className="muted" role="status">Не удалось обновить список.{active ? ' Показаны последние данные.' : ' Halo повторит запрос автоматически.'}</div>}
 
       <Card>
         <div className="row-between">
@@ -118,7 +130,7 @@ export function Connections() {
                         {formatBytes(c.download)}
                       </td>
                       <td>
-                        <button className="icon-btn" title="Закрыть" onClick={() => run('connections:close', c.id)}>
+                        <button className="icon-btn" title="Закрыть" disabled={stale} onClick={() => run('connections:close', c.id)}>
                           <Icon name="x" size={13} />
                         </button>
                       </td>

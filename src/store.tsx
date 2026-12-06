@@ -30,7 +30,7 @@ interface Ctx {
 const HaloCtx = createContext<Ctx | null>(null);
 const HISTORY = 60;
 const EMPTY_DELAYS: Record<string, number> = {};
-const scopeFor = (profileId: string | null | undefined, connectedAt: number | undefined) => `${profileId ?? ''}:${connectedAt ?? 0}`;
+const scopeFor = (profileId: string | null | undefined, connectedAt: number | undefined, revision?: number) => `${profileId ?? ''}:${connectedAt ?? 0}:${revision ?? 0}`;
 
 export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
@@ -38,7 +38,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   const [history, setHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
   const [screen, setScreen] = useState<Screen>(() => SCREENS.find((candidate) => location.hash === `#${candidate}`) ?? 'home');
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const scope = scopeFor(state?.activeProfileId, state?.connectedAt);
+  const scope = scopeFor(state?.activeProfileId, state?.connectedAt, state?.proxyRevision);
   const scopeRef = useRef(scope);
   const requestId = useRef(0);
   scopeRef.current = scope;
@@ -125,7 +125,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         pendingUpdate = undefined;
         setState(next);
       }),
-      halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt), (prev) => ({ ...prev, [d.name]: d.delay }))),
+      halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt, d.proxyRevision), (prev) => ({ ...prev, [d.name]: d.delay }))),
       halo.onTraffic((t) => {
         setTraffic(t);
         setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
@@ -165,7 +165,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     refreshProxies();
     const t = setInterval(refreshProxies, 5000);
     return () => clearInterval(t);
-  }, [state?.connected, state?.selectedNode, state?.activeProfileId, refreshProxies]);
+  }, [state?.connected, state?.selectedNode, state?.activeProfileId, state?.connectedAt, state?.proxyRevision, refreshProxies]);
 
   const value: Ctx = { state, traffic, history, screen, go: setScreen, toasts, toast, closeToast, run, delays, setDelays, currentNode, refreshProxies };
   return <HaloCtx.Provider value={value}>{children}</HaloCtx.Provider>;
