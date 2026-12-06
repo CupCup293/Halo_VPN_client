@@ -29,34 +29,58 @@ function optionsFor(action: AppAction) {
 export function Apps() {
   const { state, run } = useHalo();
   const [tab, setTab] = useState<'saved' | 'installed' | 'running'>('saved');
-  const [running, setRunning] = useState<RunningApp[] | null>(null);
-  const [installed, setInstalled] = useState<RunningApp[] | null>(null);
+  const [listRevision, setListRevision] = useState(0);
+  const [inventory, setInventory] = useState<{
+    tab: 'installed' | 'running'; revision: number; rows?: RunningApp[]; failed?: boolean;
+  } | null>(null);
   const [q, setQ] = useState('');
   const [settingsProcess, setSettingsProcess] = useState<string | null>(() => sessionStorage.getItem('halo:edit-rule'));
-  const [observation, setObservation] = useState<{ process: string; route: RouteObservation | null }>();
+  const [observation, setObservation] = useState<{ process: string; session: number; route: RouteObservation | null }>();
   const [wifi, setWifi] = useState<WifiNetwork | null | undefined>();
 
   useEffect(() => {
-    if (tab === 'running' && !running) run<RunningApp[]>('apps:running').then((r) => setRunning(r || []));
-    if (tab === 'installed' && !installed) run<RunningApp[]>('apps:installed').then((r) => setInstalled(r || []));
-  }, [tab, running, installed, run]);
+    if (tab === 'saved') return;
+    let current = true;
+    halo.call<RunningApp[]>(tab === 'running' ? 'apps:running' : 'apps:installed')
+      .then((rows) => { if (current) setInventory({ tab, revision: listRevision, rows }); })
+      .catch(() => { if (current) setInventory({ tab, revision: listRevision, failed: true }); });
+    return () => { current = false; };
+  }, [tab, listRevision]);
 
   useEffect(() => {
     sessionStorage.removeItem('halo:edit-rule');
   }, []);
 
+  const session = state?.connected ? state.connectedAt : null;
   useEffect(() => {
     if (!settingsProcess) return;
     let cancelled = false;
     run<WifiNetwork | null>('apps:wifi').then((network) => {
       if (!cancelled) setWifi(network ?? null);
     });
-    const observe = () => halo.call<RouteObservation | null>('apps:observed', settingsProcess)
-      .then((route) => { if (!cancelled) setObservation({ process: settingsProcess, route }); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [settingsProcess, run]);
+
+  useEffect(() => {
+    if (!settingsProcess || session == null) return;
+    let cancelled = false;
+    let pending = false;
+    const observe = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const route = await halo.call<RouteObservation | null>('apps:observed', settingsProcess);
+        if (!cancelled) setObservation({ process: settingsProcess, session, route });
+      } catch {
+        if (!cancelled) setObservation(undefined);
+      } finally {
+        pending = false;
+      }
+    };
     void observe();
     const interval = setInterval(observe, 1500);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [settingsProcess, run]);
+  }, [settingsProcess, session]);
 
   if (!state) return null;
   const rules = state.appRules;
@@ -77,14 +101,15 @@ export function Apps() {
     if (app) setAction(app, 'vpn');
   }
 
-  const external = tab === 'running' ? running : installed;
+  const currentInventory = inventory?.tab === tab && inventory.revision === listRevision ? inventory : null;
+  const external = currentInventory?.rows;
   const source: AppRule[] =
     tab === 'saved'
       ? rules.map((r) => ({ ...r }))
       : (external || []).map((a) => ({ ...a, action: ruleOf(a.process)?.action || ('rules' as AppAction) }));
   const query = q.trim().toLowerCase();
   const list = source.filter((a) => !query || a.name.toLowerCase().includes(query) || a.process.toLowerCase().includes(query));
-  const lastRoute = observation?.process === settingsProcess ? observation?.route : null;
+  const lastRoute = observation?.process === settingsProcess && observation?.session === session ? observation?.route : null;
 
   return (
     <div className="screen">
@@ -107,17 +132,17 @@ export function Apps() {
           value={tab}
           options={[
             { value: 'saved', label: `Мои правила · ${rules.length}` },
-            { value: 'installed', label: `Установленные${installed ? ` · ${installed.length}` : ''}` },
-            { value: 'running', label: `Запущенные${running ? ` · ${running.length}` : ''}` },
+            { value: 'installed', label: `Установленные${tab === 'installed' && external ? ` · ${external.length}` : ''}` },
+            { value: 'running', label: `Запущенные${tab === 'running' && external ? ` · ${external.length}` : ''}` },
           ]}
-          onChange={(next) => { setTab(next); setSettingsProcess(null); }}
+          onChange={(next) => { setTab(next); setListRevision((value) => value + 1); setSettingsProcess(null); }}
         />
         <label className="search grow">
           <Icon name="search" size={16} />
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Поиск приложения" />
         </label>
         {tab !== 'saved' && (
-          <button className="btn" onClick={() => (tab === 'running' ? setRunning(null) : setInstalled(null))}>
+          <button className="btn" onClick={() => setListRevision((value) => value + 1)} disabled={!currentInventory}>
             <Icon name="refresh" size={15} /> Обновить
           </button>
         )}
@@ -127,7 +152,9 @@ export function Apps() {
       </div>
 
       <div className="card list-card grow-card scroll">
-        {tab !== 'saved' && !external ? (
+        {currentInventory?.failed ? (
+          <div className="empty" role="status">Не удалось получить список программ. Нажмите «Обновить», чтобы повторить.</div>
+        ) : tab !== 'saved' && !external ? (
           <div className="empty">
             <span className="spinner" /> Собираю список программ…
           </div>

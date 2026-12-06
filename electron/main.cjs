@@ -738,6 +738,7 @@ async function connectNow() {
 function resetSession() {
   connectionRead = null;
   activeObservations.clear();
+  appObservations.clear();
   trafficBaseline.clear();
   if (trafficDirty) {
     try { store.save(); trafficDirty = false; } catch { /* сохраним позже */ }
