@@ -18,6 +18,7 @@ const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./
 const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
+const bundledCoreVersion = require('./core-release.cjs');
 const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
@@ -148,7 +149,7 @@ function publicState() {
       updating: geoState.updating, error: geoState.error, diagnostic: geoState.diagnostic, bundled: bundledGeo(),
       unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
-    coreVersion: 'mihomo 1.19',
+    coreVersion: app.isPackaged ? `mihomo ${bundledCoreVersion}` : 'mihomo (локальная сборка)',
     service: serviceInfo,
     conflicts,
     uplinks,
@@ -654,7 +655,15 @@ async function canTun() {
   return !process.env.APPIMAGE && await hasLinuxTunCapability(core.binPath);
 }
 
-function needAdminError() {
+async function needAdminError() {
+  if (process.platform === 'win32') {
+    const info = await refreshService();
+    if (info.outdated) {
+      const err = new Error('Halo уже обновлён. Подтвердите обновление службы Windows, чтобы TUN использовал новое ядро');
+      err.code = 'NEED_SERVICE_UPDATE';
+      return err;
+    }
+  }
   const err = new Error(process.platform === 'win32'
     ? 'Для TUN-режима установите службу Halo (Настройки → Сеть) или запустите Halo от администратора'
     : 'Для TUN распакуйте Linux-архив и выдайте ядру право: sudo setcap cap_net_admin,cap_net_bind_service+ep resources/core/mihomo');
@@ -720,7 +729,7 @@ async function connectNow() {
   if (core.running) await core.stop();
   const s = store.data.settings;
   validateExitRules(store.data, s);
-  if (s.tun && !(await canTun())) throw needAdminError();
+  if (s.tun && !(await canTun())) throw await needAdminError();
   try {
     await freePort(s.mixedPort, s.allowLan ? '0.0.0.0' : '127.0.0.1');
   } catch (error) {
@@ -1340,7 +1349,7 @@ async function setSettingsNow(input) {
   }
   const wasConnected = connected;
   const enableTun = next.tun && !before.tun;
-  if (wasConnected && enableTun && !(await canTun())) throw needAdminError();
+  if (wasConnected && enableTun && !(await canTun())) throw await needAdminError();
   const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
   const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
   let proxyAttempted = false;
@@ -1436,7 +1445,7 @@ async function autoConnect() {
       return;
     } catch (e) {
       if (generation !== autoConnectGeneration || quitting) return;
-      if (e.code === 'NEED_ADMIN' || e.code === 'NEED_TUN_PRIVILEGES' || attempt === 6) {
+      if (e.code === 'NEED_ADMIN' || e.code === 'NEED_SERVICE_UPDATE' || e.code === 'NEED_TUN_PRIVILEGES' || attempt === 6) {
         notify(APP_NAME, `Не удалось подключиться автоматически: ${e.message}`);
         send('error', { message: e.message, code: e.code });
         return;

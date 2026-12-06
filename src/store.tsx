@@ -79,17 +79,30 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     [toast],
   );
 
+  const serviceUpdateAction = useMemo(
+    () => ({
+      label: 'Обновить службу',
+      run: () => halo.call('service:install')
+        .then(() => toast('Служба Halo обновлена. Можно подключить TUN'))
+        .catch((e: Error) => toast(e.message)),
+    }),
+    [toast],
+  );
+  const actionForError = useCallback((code?: string) =>
+    code === 'NEED_SERVICE_UPDATE' ? serviceUpdateAction : code === 'NEED_ADMIN' ? adminAction : undefined,
+  [adminAction, serviceUpdateAction]);
+
   const run = useCallback(
     async <T,>(channel: string, ...args: unknown[]) => {
       try {
         return await halo.call<T>(channel, ...args);
       } catch (e) {
         const err = e as Error & { code?: string };
-        toast(err.message, err.code === 'NEED_ADMIN' ? adminAction : undefined);
+        toast(err.message, actionForError(err.code));
         return undefined;
       }
     },
-    [toast, adminAction],
+    [toast, actionForError],
   );
 
   const refreshProxies = useCallback(async () => {
@@ -130,7 +143,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         setTraffic(t);
         setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
       }),
-      halo.onError((e) => toast(e.message, e.code === 'NEED_ADMIN' ? adminAction : undefined)),
+      halo.onError((e) => toast(e.message, actionForError(e.code))),
       // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
       halo.onUpdate?.((update: UpdateState) => {
         if (disposed) return;
@@ -152,7 +165,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
       disposed = true;
       offs.forEach((f) => f());
     };
-  }, [toast, adminAction, setScopedDelays]);
+  }, [toast, actionForError, setScopedDelays]);
 
   useEffect(() => {
     if (!state?.connected) {

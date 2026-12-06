@@ -1,6 +1,7 @@
 // Ресурсы для сборки, которые не хранятся в git:
 //   --geo          resources/geo/GeoIP.dat, GeoSite.dat — базы runetfreedom, вшиваются в установщик (Halo работает без сети);
 //   --core-linux, --core-windows — закреплённые сборки ядра для выпуска.
+//   --verify-packaged=<директория ресурсов> — сверить файл из собранного приложения и запустить -v.
 // Без флагов скачивает базы. Флаг --force перезагружает запрошенные ресурсы.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,7 +12,8 @@ const { execFileSync } = require('node:child_process');
 const { validateGeo, updateGeo, TARGET } = require('../electron/geo-update.cjs');
 
 const root = path.join(__dirname, '..');
-const MIHOMO_VERSION = 'v1.19.34';
+const version = require('../electron/core-release.cjs');
+const MIHOMO_VERSION = `v${version}`;
 // Archive digests are published with the upstream release. Binary digests let us
 // reject stale local cores even when the expected file already exists.
 const CORES = {
@@ -87,7 +89,8 @@ function unpackCore(archive, spec) {
     const file = path.join(dir, spec.archive);
     fs.writeFileSync(file, archive, { flag: 'wx' });
     // Read exactly the manifest entry; never unpack archive paths into resources.
-    return execFileSync('tar.exe', ['-xOf', file, spec.entry], {
+    const windows = process.platform === 'win32';
+    return execFileSync(windows ? 'tar.exe' : 'unzip', [windows ? '-xOf' : '-p', file, spec.entry], {
       maxBuffer: MAX_CORE, timeout: 30000, windowsHide: true,
     });
   } finally {
@@ -101,9 +104,6 @@ async function fetchCore(platform) {
   if (!force && currentCore(file, spec.binarySha)) {
     console.log(`core-${platform}: ${MIHOMO_VERSION} уже проверен`);
     return;
-  }
-  if (platform === 'windows' && process.platform !== 'win32') {
-    throw new Error('Для извлечения Windows-ядра запустите команду в Windows.');
   }
   console.log(`core-${platform}: скачиваю ${spec.archive}`);
   const archive = await download([`https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${spec.archive}`]);
@@ -120,7 +120,21 @@ async function fetchCore(platform) {
   }
 }
 
+function verifyPackaged(resources) {
+  if (!resources) throw new Error('Укажите директорию ресурсов сборки');
+  const spec = process.platform === 'win32' ? CORES.windows : CORES.linux;
+  // Both installers store the core under resources/core, even though the
+  // Linux executable is staged in a separate directory in the checkout.
+  const bin = path.resolve(resources, 'core', path.basename(spec.target));
+  if (!currentCore(bin, spec.binarySha)) throw new Error(`Упакованное ядро не соответствует ${MIHOMO_VERSION}: ${bin}`);
+  const output = execFileSync(bin, ['-v'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+  if (!output.split(/\s+/).includes(MIHOMO_VERSION)) throw new Error(`Неожиданная версия ядра: ${output.trim()}`);
+  console.log(output.trim());
+}
+
 (async () => {
+  const verify = [...args].find((arg) => arg.startsWith('--verify-packaged='));
+  if (verify) return verifyPackaged(verify.slice('--verify-packaged='.length));
   if (args.has('--core-windows')) await fetchCore('windows');
   if (args.has('--core-linux')) await fetchCore('linux');
   if (args.has('--geo') || ![...args].some((a) => a.startsWith('--') && a !== '--force')) await fetchGeo();

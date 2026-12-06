@@ -22,11 +22,11 @@
     "test:desktop-followup": "node --test test/release-publish-constraints.test.cjs test/renderer-profile-state.test.cjs test/geo-download.test.cjs test/subscription.test.cjs test/windows-service-firewall-regressions.test.cjs test/post-validation-routing.test.cjs",
     "test:session-config": "node --test test/connection-proxy-lifecycle.test.cjs test/desktop-lifecycle-regressions.test.cjs test/config.test.cjs test/effective-route-config.test.cjs test/windows-session-recovery.test.cjs test/subscription.test.cjs test/updater.test.cjs",
     "test:desktop-regressions": "node --test test/desktop-lifecycle-regressions.test.cjs test/server-region-filters.test.cjs test/subscription.test.cjs test/updater.test.cjs test/app-udp-routing.test.cjs",
-    "dist": "npm run build && electron-builder --win",
+    "dist": "npm run build && node scripts/fetch-resources.cjs --core-windows && electron-builder --win",
     "build:service": "node scripts/build-service.cjs",
     "fetch:resources": "node scripts/fetch-resources.cjs --geo",
     "dist:linux": "npm run build && node scripts/fetch-resources.cjs --geo --core-linux && electron-builder --linux",
-    "dist:offline": "npm run build && node scripts/fetch-resources.cjs --geo && electron-builder --win --config electron-builder.offline.cjs"
+    "dist:offline": "npm run build && node scripts/fetch-resources.cjs --core-windows --geo && electron-builder --win --config electron-builder.offline.cjs"
   },
   "dependencies": {
     "js-yaml": "^4.1.0"

@@ -61,6 +61,8 @@ jobs:
             if (-not (Test-Path "release/win-unpacked/resources/$f")) { throw "Нет $f в сборке" }
           }
           if (Test-Path 'release/win-unpacked/resources/geo') { throw 'В обычном установщике не должно быть баз' }
+          node scripts/fetch-resources.cjs --verify-packaged=release/win-unpacked/resources
+          if ($LASTEXITCODE -ne 0) { throw "Некорректное ядро в сборке" }
           $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
       # Offline-установщик: то же приложение, списки блокировок уже внутри — ставится без интернета.
@@ -76,6 +78,8 @@ jobs:
           foreach ($f in 'core/mihomo.exe', 'service/halo-service.exe', 'geo/GeoIP.dat', 'geo/GeoSite.dat') {
             if (-not (Test-Path "release/win-unpacked/resources/$f")) { throw "Нет $f в Offline-сборке" }
           }
+          node scripts/fetch-resources.cjs --verify-packaged=release/win-unpacked/resources
+          if ($LASTEXITCODE -ne 0) { throw "Некорректное ядро в сборке" }
           $sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha256  $name" | Set-Content -Encoding ascii "release/$name.sha256"
       - uses: actions/upload-artifact@v4
@@ -108,7 +112,7 @@ jobs:
             test -s "linux-unpacked/resources/$f" || { echo "::error::Нет $f в сборке"; exit 1; }
           done
           test -x linux-unpacked/resources/core/mihomo
-          linux-unpacked/resources/core/mihomo -v
+          node ../scripts/fetch-resources.cjs --verify-packaged=linux-unpacked/resources
           export HALO_SNAP="$RUNNER_TEMP/halo-linux-screens"
           export XDG_CONFIG_HOME="$RUNNER_TEMP/halo-linux-config"
           timeout 60s xvfb-run -a linux-unpacked/halo-vpn --no-sandbox --disable-gpu
