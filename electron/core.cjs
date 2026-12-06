@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
+const { StringDecoder } = require('node:string_decoder');
 const { stopLocalChild } = require('./core-stop.cjs');
 
 class Core extends EventEmitter {
@@ -59,6 +60,35 @@ class Core extends EventEmitter {
       });
   }
 
+  captureOutput(stream, holder) {
+    const decoder = new StringDecoder('utf8');
+    const limit = 64 * 1024;
+    let pending = '';
+    let truncated = false;
+    const consume = (text) => {
+      const parts = text.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (!truncated) {
+          const left = limit - pending.length;
+          pending += part.slice(0, left);
+          truncated = part.length > left;
+        }
+        if (i < parts.length - 1) {
+          this.onOutput(pending + (truncated ? '…' : ''), holder);
+          pending = '';
+          truncated = false;
+        }
+      }
+    };
+    stream.on('data', (chunk) => consume(decoder.write(chunk)));
+    return () => {
+      consume(decoder.end());
+      if (pending) this.onOutput(pending + (truncated ? '…' : ''), holder);
+      pending = '';
+    };
+  }
+
   async start() {
     if (this.running) return;
     if (this.service && (await this.service.ready())) return this.startViaService();
@@ -66,11 +96,11 @@ class Core extends EventEmitter {
     const proc = spawn(this.binPath, ['-d', this.geoDir, '-f', this.configPath], { windowsHide: true });
     this.proc = proc;
     const out = { failure: '' };
-    proc.stdout.on('data', (buf) => this.onOutput(buf, out));
-    proc.stderr.on('data', (buf) => this.onOutput(buf, out));
+    const flushOutput = [this.captureOutput(proc.stdout, out), this.captureOutput(proc.stderr, out)];
     proc.on('error', (error) => { out.failure = error.message; });
     this.procClosed = new Promise((resolve) => {
       proc.once('close', (code) => {
+        flushOutput.forEach((flush) => flush());
         resolve();
         if (this.proc !== proc) return;
         this.proc = null;

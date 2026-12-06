@@ -2042,10 +2042,14 @@ function createUpdater() {
     lastStatus = state.status;
     if (state.status === 'available' && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
-      store.save();
-      notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`);
+      try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
+      try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
+      catch { /* the release is still shown in Settings */ }
     }
-    if (state.status === 'ready') notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`);
+    if (state.status === 'ready') {
+      try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
+      catch { /* a notification error must not turn a verified installer into a download error */ }
+    }
     broadcast();
   });
   updater.cleanup();
@@ -2062,15 +2066,33 @@ function openUpdatePage() {
   return shell.openExternal(page);
 }
 
-/** Отключает VPN (чтобы не остался системный прокси), запускает тихую установку и закрывает Halo. */
-async function installUpdate() {
+/** Restore the system proxy before passing control to the requested installer. */
+let installRun = null;
+function installUpdate() {
+  if (installRun) return installRun;
+  installRun = installUpdateNow().finally(() => { installRun = null; });
+  return installRun;
+}
+
+async function installUpdateNow() {
   if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
+  const wasConnected = connected;
+  let disconnected = false;
   quitting = true;
+  const stopping = disconnect();
+  const generation = autoConnectGeneration;
   try {
-    await disconnect();
+    await stopping;
+    disconnected = true;
     await updater.launchInstaller();
   } catch (error) {
     quitting = false;
+    if (wasConnected && disconnected && generation === autoConnectGeneration) {
+      try { await connect(); }
+      catch (reconnectError) {
+        throw new Error(`${error.message}. Не удалось восстановить VPN: ${reconnectError.message}`, { cause: error });
+      }
+    }
     throw error;
   }
   app.quit();
