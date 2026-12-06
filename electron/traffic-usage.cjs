@@ -9,38 +9,55 @@ function localDay(now) {
 const counter = (value) => Number.isSafeInteger(value) && value >= 0;
 function restoreTrafficDays(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const valid = Object.entries(value).filter(([day, entries]) => /^\d{4}-\d{2}-\d{2}$/.test(day) && Array.isArray(entries));
+  const valid = Object.keys(value).filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && Array.isArray(value[day]))
+    .sort().slice(-MAX_DAYS).map((day) => [day, value[day]]);
   return Object.fromEntries(valid.map(([day, entries]) => [day, entries.filter((entry) =>
     typeof entry?.process === 'string' && typeof entry.route === 'string' && counter(entry.up) && counter(entry.down))]));
 }
 
-function sampleTraffic(days, baseline, connections, now = Date.now()) {
-  const day = localDay(now);
-  const totals = new Map((days[day] || []).map((entry) => [JSON.stringify([entry.process, entry.route]), entry]));
+function summarizeDeltas(baseline, connections) {
   const next = new Map();
-  let changed = false;
-  for (const connection of connections) {
-    const { id, process, observation, upload, download } = connection;
+  const deltas = new Map();
+  for (const { id, process, observation, upload, download } of connections) {
     const previous = baseline.get(id);
     if (!process || !counter(upload) || !counter(download)) {
       if (previous) next.set(id, previous);
       continue;
     }
+    const up = previous && upload >= previous.upload ? upload - previous.upload : upload;
+    const down = previous && download >= previous.download ? download - previous.download : download;
+    next.set(id, previous?.upload === upload && previous.download === download ? previous : { upload, download });
+    if (!up && !down) continue;
     const route = observation?.kind === 'adapter' ? observation.adapter || 'Адаптер'
       : { vpn: 'VPN', direct: 'Напрямую', block: 'Блокировка', unknown: 'Неизвестно' }[observation?.kind] || 'Неизвестно';
-    next.set(id, { upload, download });
-    const delta = (value, old) => old === undefined || value < old ? value : value - old;
-    const up = delta(upload, previous?.upload);
-    const down = delta(download, previous?.download);
-    if (!up && !down) continue;
     const key = JSON.stringify([process, route]);
-    const total = totals.get(key) || { process, route, up: 0, down: 0 };
-    if (!totals.has(key) && totals.size >= 2000) continue;
-    totals.set(key, { ...total, up: total.up + up, down: total.down + down });
+    const delta = deltas.get(key);
+    if (delta) {
+      delta.up += up;
+      delta.down += down;
+    } else {
+      deltas.set(key, { process, route, up, down });
+    }
+  }
+  return { next, deltas };
+}
+
+function sampleTraffic(days, baseline, connections, now = Date.now()) {
+  const { next, deltas } = summarizeDeltas(baseline, connections);
+  // A quiet poll shouldn't rebuild or sort any of the persisted daily data.
+  if (!deltas.size) return { days, baseline: next };
+  const day = localDay(now);
+  const totals = new Map((days[day] || []).map((entry) => [JSON.stringify([entry.process, entry.route]), entry]));
+  let changed = false;
+  for (const [key, delta] of deltas) {
+    const previous = totals.get(key);
+    if (!previous && totals.size >= 2000) continue;
+    totals.set(key, previous ? { ...previous, up: previous.up + delta.up, down: previous.down + delta.down } : delta);
     changed = true;
   }
   if (!changed) return { days, baseline: next };
   const updated = { ...days, [day]: [...totals.values()] };
+  if (Object.hasOwn(days, day)) return { days: updated, baseline: next };
   const last = Object.keys(updated).sort().slice(-MAX_DAYS);
   return { days: Object.fromEntries(last.map((key) => [key, updated[key]])), baseline: next };
 }

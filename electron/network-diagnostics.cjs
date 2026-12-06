@@ -49,4 +49,53 @@ async function probeExit(listener) {
   return { ip: data.ip, country: /^[A-Z]{2}$/.test(data.country) ? data.country : null, checkedAt: Date.now() };
 }
 
-module.exports = { CHANNELS, connectionProcess, observedRoute, freePort, probeExit };
+/**
+ * Measure only the expected bytes, never buffer the test download, and don't
+ * publish a rate for a short response, an error document, or another session.
+ */
+async function measureDownload(fetchSample, expected, isCurrent, timeout = 60000) {
+  const started = performance.now();
+  const signal = AbortSignal.timeout(timeout);
+  const ensureCurrent = () => {
+    signal.throwIfAborted();
+    if (!isCurrent()) throw new Error('Подключение изменилось во время замера');
+  };
+  ensureCurrent();
+  const response = await fetchSample({ cache: 'no-store', signal });
+  let reader;
+  try {
+    ensureCurrent();
+    if (!response.ok) throw new Error(`сервер ответил ${response.status}`);
+    const contentType = response.headers.get('content-type')?.toLowerCase();
+    if (contentType?.includes('html') || contentType?.includes('json')) {
+      throw new Error('Сервер вернул страницу вместо данных замера');
+    }
+    const length = response.headers.get('content-length');
+    const encoding = response.headers.get('content-encoding');
+    if ((!encoding || encoding === 'identity') && length !== null && Number(length) !== expected) {
+      throw new Error('Сервер вернул неожиданный размер данных');
+    }
+    if (!response.body) throw new Error('Сервер вернул пустой ответ');
+    reader = response.body.getReader();
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      ensureCurrent();
+      if (done) break;
+      received += value.byteLength;
+      if (received > expected) throw new Error('Сервер вернул больше данных, чем ожидалось');
+    }
+    if (received !== expected) throw new Error('Загрузка завершилась до получения всех данных');
+    const elapsed = Math.max(1, performance.now() - started);
+    return { mbps: Math.round(received * 8 / elapsed / 100) / 10 };
+  } finally {
+    if (reader) {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    } else {
+      void response.body?.cancel().catch(() => {});
+    }
+  }
+}
+
+module.exports = { CHANNELS, connectionProcess, observedRoute, freePort, probeExit, measureDownload };

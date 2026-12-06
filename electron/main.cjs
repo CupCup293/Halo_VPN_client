@@ -12,7 +12,7 @@ const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routin
 const { createProxyReader } = require('./proxy-snapshot.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
 const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
-const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit } = require('./network-diagnostics.cjs');
+const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit, measureDownload } = require('./network-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
 const { configureFirewall, firewallStatus } = require('./firewall.cjs');
 const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./subscription-pool.cjs');
@@ -530,8 +530,17 @@ async function sampleConnections(request) {
   const result = await core.api('GET', '/connections');
   // An old poll must not write observations or traffic after the VPN reconnects.
   if (!connected || !core.running || connectionRead !== request) return { connections: [] };
+  // Mihomo uses null for an empty connection list. A missing or malformed
+  // list isn't an empty sample: throwing preserves active rows and counters.
+  if (!result || !Object.hasOwn(result, 'connections') || (result.connections !== null && !Array.isArray(result.connections))) {
+    throw new Error('Ядро не вернуло список соединений');
+  }
+  const connections = result.connections || [];
+  if (connections.some((connection) => typeof connection?.id !== 'string' || !connection.id)) {
+    throw new Error('Ядро вернуло неполный список соединений');
+  }
   const seen = new Map();
-  for (const connection of result?.connections || []) {
+  for (const connection of connections) {
     const process = connectionProcess(connection);
     const observation = activeObservations.get(connection.id) || observedRoute(connection, appliedConfig);
     connection.observation = observation;
@@ -546,13 +555,39 @@ async function sampleConnections(request) {
     if (appObservations.size > 500) appObservations.delete(appObservations.keys().next().value);
   }
   activeObservations = seen;
-  const sample = sampleTraffic(store.data.trafficUsage, trafficBaseline, result?.connections || []);
+  const sample = sampleTraffic(store.data.trafficUsage, trafficBaseline, connections);
   trafficBaseline = sample.baseline;
   if (sample.days !== store.data.trafficUsage) {
     store.data.trafficUsage = sample.days;
     trafficDirty = true;
   }
-  return result || { connections: [] };
+  return { ...result, connections };
+}
+
+async function resetTrafficUsage() {
+  // Finish any older read and sample live counters before clearing. Keeping
+  // this baseline means the next poll only counts bytes after the reset.
+  if (connected && core.running) {
+    await connectionRead?.promise.catch(() => {});
+    await readConnections();
+  }
+  const before = store.data.trafficUsage;
+  store.data.trafficUsage = {};
+  try {
+    store.save();
+  } catch (error) {
+    store.data.trafficUsage = before;
+    throw error;
+  }
+  trafficDirty = false;
+}
+
+async function closeConnection(session, id) {
+  if (!connected || !core.running || session !== connectedAt) {
+    throw new Error('Подключение уже изменилось. Обновите список соединений');
+  }
+  if (id !== null && (typeof id !== 'string' || id.length === 0)) throw new Error('Не указано соединение');
+  return core.api('DELETE', id === null ? '/connections' : `/connections/${encodeURIComponent(id)}`);
 }
 
 function refreshAppNetwork(changedProcess) {
@@ -1063,15 +1098,15 @@ async function checkServices() {
 }
 
 async function speedTest() {
+  if (!connected || !core.running) throw new Error('Подключитесь, чтобы проверить скорость');
+  const sessionId = connectedAt;
+  const port = store.data.settings.mixedPort;
+  const current = () => connected && core.running && sessionId === connectedAt && store.data.settings.mixedPort === port;
   const ses = probeSession();
-  await ses.setProxy({ proxyRules: `127.0.0.1:${store.data.settings.mixedPort}` });
-  const t0 = Date.now();
+  await ses.setProxy({ proxyRules: `127.0.0.1:${port}` });
+  const expected = 20000000;
   try {
-    const res = await ses.fetch('https://speed.cloudflare.com/__down?bytes=20000000', { cache: 'no-store', signal: AbortSignal.timeout(60000) });
-    if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
-    const buf = await res.arrayBuffer();
-    const sec = (Date.now() - t0) / 1000;
-    return { mbps: Math.round(((buf.byteLength * 8) / sec / 1e6) * 10) / 10 };
+    return await measureDownload((options) => ses.fetch(`https://speed.cloudflare.com/__down?bytes=${expected}`, options), expected, current);
   } catch (error) {
     throw new Error(`Тест скорости не удался: ${error.name === 'TimeoutError' ? 'нет ответа за 60 с' : error.message}`);
   }
@@ -1747,7 +1782,7 @@ function registerIpc() {
     const today = localDay(Date.now());
     return trafficTotals(store.data.trafficUsage, date.test(from) ? from : today, date.test(to) ? to : today);
   });
-  handle('routing:traffic:reset', () => { store.data.trafficUsage = {}; store.save(); trafficDirty = false; });
+  handle('routing:traffic:reset', () => serial(resetTrafficUsage));
   handle('routing:export', async () => {
     const { filePath, canceled } = await dialog.showSaveDialog(win, { defaultPath: 'halo-routing.json', filters: [{ name: 'Правила Halo', extensions: ['json'] }] });
     if (canceled) return false;
@@ -2034,10 +2069,7 @@ function registerIpc() {
     }
   });
   handle('connections:get', readConnections);
-  handle('connections:close', async (id) => {
-    if (!core.running) return null;
-    return core.api('DELETE', id ? `/connections/${encodeURIComponent(String(id))}` : '/connections');
-  });
+  handle('connections:close', (session, id) => serial(() => closeConnection(session, id)));
   handle('check:services', checkServices);
   handle('check:speed', speedTest);
   handle('core:logs', () => core.logs);

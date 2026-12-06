@@ -72,7 +72,7 @@ export function Connections() {
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Хост или приложение" />
         </label>
         <span className="spacer" />
-        <button className="btn orange-text" onClick={() => run('connections:close')} disabled={stale || !list.length}>
+        <button className="btn orange-text" onClick={() => run('connections:close', scope, null)} disabled={stale || !list.length}>
           Закрыть все
         </button>
       </header>
@@ -130,7 +130,7 @@ export function Connections() {
                         {formatBytes(c.download)}
                       </td>
                       <td>
-                        <button className="icon-btn" title="Закрыть" disabled={stale} onClick={() => run('connections:close', c.id)}>
+                        <button className="icon-btn" title="Закрыть" disabled={stale} onClick={() => run('connections:close', scope, c.id)}>
                           <Icon name="x" size={13} />
                         </button>
                       </td>
