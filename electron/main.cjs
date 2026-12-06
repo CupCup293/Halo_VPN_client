@@ -734,7 +734,18 @@ async function connectNow() {
     } catch (error) {
       throw new Error(`Не удалось включить системный прокси: ${error.message}`);
     }
-  }, () => applySelectedNode().catch(() => {}), () => {
+  }, async () => {
+    const selected = selectedNodeFor(store.activeProfile);
+    if (!selected || selected === AUTO) {
+      // The core already starts with its automatic group; refreshing its choice is best effort.
+      await applySelectedNode().catch(() => {});
+      return;
+    }
+    try { await applySelectedNode(); }
+    catch (error) {
+      throw new Error(`Не удалось подключиться через выбранный сервер «${selected}»: ${error.message}`, { cause: error });
+    }
+  }, () => {
     connected = true;
     connectedAt = Date.now();
   }, () => shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); }));
@@ -1993,10 +2004,24 @@ async function installUpdate() {
   app.quit();
 }
 
-app.on('second-instance', (_e, argv) => {
-  showWindow();
-  handleDeepLink(argv);
-});
+let startupReady = false;
+let launchQueue = Promise.resolve();
+const pendingLaunches = [];
+
+function acceptLaunch(argv, raiseWindow = false) {
+  if (!startupReady) {
+    // OS launches can arrive while abandoned proxy recovery is still reading settings.
+    if (pendingLaunches.length < 8) pendingLaunches.push({ argv, raiseWindow });
+    return;
+  }
+  if (quitting) return;
+  if (raiseWindow) showWindow();
+  launchQueue = launchQueue.then(() => {
+    if (!quitting) return handleDeepLink(argv);
+  }).catch((error) => send('error', { message: error.message }));
+}
+
+app.on('second-instance', (_e, argv) => acceptLaunch(argv, true));
 
 // Имя в уведомлениях Windows берётся у ярлыка с этим AppUserModelId (appId из сборки).
 app.setAppUserModelId('app.halo.vpn');
@@ -2100,7 +2125,9 @@ app.whenReady().then(async () => {
 
   if (isDev) app.setAsDefaultProtocolClient('halo', process.execPath, [path.resolve(__dirname, '..')]);
   else app.setAsDefaultProtocolClient('halo');
-  handleDeepLink(process.argv);
+  startupReady = true;
+  acceptLaunch(process.argv);
+  for (const { argv, raiseWindow } of pendingLaunches.splice(0)) acceptLaunch(argv, raiseWindow);
 });
 
 app.on('before-quit', (e) => {
