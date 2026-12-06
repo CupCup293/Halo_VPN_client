@@ -446,4 +446,5 @@ function parseNamedChecksum(text, name) {
   return fields.length === 2 && fields[1].replace(/^\*/, '') === name ? digest : null;
 }
 
-module.exports = { Updater, parseVersion, compareVersions, repoFromPackage, parseSha256, releaseInfo };
+module.exports = { Updater, parseVersion, compareVersions, repoFromPackage, parseSha256, releaseInfo,
+  parseNamedChecksum, matchesInstaller, readMetadata, MAX_INSTALLER, MAX_CHECKSUM_METADATA };
