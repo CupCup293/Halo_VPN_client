@@ -876,9 +876,38 @@ async function updateProfile(id) {
     // A routing transaction can replace the stored objects while the request is in flight.
     const current = store.data.profiles.find((x) => x.id === id && x.url === url);
     if (!current || profileUpdates.get(id) !== run) return;
-    Object.assign(current, { proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format, supportUrl: data.supportUrl, updatedAt: Date.now() });
-    store.save();
-    if (store.data.activeProfileId === id || store.data.activeProfileId === MERGED) await applyConfig().catch(() => {});
+    const patch = {
+      proxies: uniqueNames(data.proxies), usage: data.usage, format: data.format,
+      supportUrl: data.supportUrl, updatedAt: Date.now(),
+    };
+    const previous = Object.fromEntries(Object.keys(patch).map((field) => [field, current[field]]));
+    const affectsLive = () => store.data.activeProfileId === id || store.data.activeProfileId === MERGED;
+    let persisted = false;
+    let reloading = false;
+    Object.assign(current, patch);
+    try {
+      store.save();
+      persisted = true;
+      if (affectsLive()) {
+        reloading = true;
+        await applyConfig();
+      }
+    } catch (error) {
+      const latest = store.data.profiles.find((item) => item.id === id && item.url === url);
+      const failures = [];
+      if (latest?.updatedAt === patch.updatedAt && profileUpdates.get(id) === run) {
+        Object.assign(latest, previous);
+        if (persisted) {
+          try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+        }
+        if (reloading && affectsLive()) {
+          try { await applyConfig(); } catch (restoreError) { failures.push(restoreError.message); }
+        }
+      }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Обновление подписки не применено: ${error.message}${reason}`, { cause: error });
+    }
     broadcast();
   })().finally(() => {
     if (profileUpdates.get(id) === run) profileUpdates.delete(id);
@@ -1281,6 +1310,7 @@ async function setSettingsNow(input) {
   const restart = wasConnected && (before.mixedPort !== next.mixedPort || (enableTun && !core.viaService));
   const changeProxy = wasConnected && before.systemProxy !== next.systemProxy;
   let proxyAttempted = false;
+  let loginAttempted = false;
   const applyLiveProxy = async (enabled, port) => {
     if (enabled) {
       await waitForLocalListeners(core, [port]);
@@ -1301,9 +1331,18 @@ async function setSettingsNow(input) {
       await applyConfig();
       if (changeProxy) await applyLiveProxy(next.systemProxy, next.mixedPort);
     }
+    if (partial.launchAtLogin !== undefined && before.launchAtLogin !== next.launchAtLogin) {
+      loginAttempted = true;
+      syncLoginItem(next.launchAtLogin);
+    }
     store.save();
   } catch (error) {
     store.data.settings = before;
+    let loginRestoreError;
+    if (loginAttempted) {
+      try { syncLoginItem(before.launchAtLogin); }
+      catch (restoreError) { loginRestoreError = restoreError; }
+    }
     try {
       if (restart) {
         if (core.running || proxySetByUs) await disconnectNow();
@@ -1320,12 +1359,13 @@ async function setSettingsNow(input) {
       }
     } catch (rollbackError) {
       broadcast();
-      throw new Error(`${error.message}. Не удалось восстановить подключение: ${rollbackError.message}`);
+      const loginHint = loginRestoreError ? `. Автозапуск: ${loginRestoreError.message}` : '';
+      throw new Error(`${error.message}. Не удалось восстановить подключение: ${rollbackError.message}${loginHint}`, { cause: error });
     }
     broadcast();
+    if (loginRestoreError) throw new Error(`${error.message}. Не удалось восстановить автозапуск: ${loginRestoreError.message}`, { cause: error });
     throw error;
   }
-  if (partial.launchAtLogin !== undefined) syncLoginItem(next.launchAtLogin);
   if (partial.autoUpdateApp === true && !before.autoUpdateApp) updater.check().catch(() => {});
   if (partial.autoUpdateLists === true && !before.autoUpdateLists) scheduledGeoUpdate();
   broadcast();
@@ -1336,12 +1376,16 @@ async function setSettingsNow(input) {
 function syncLoginItem(on) {
   if (process.env.HALO_SNAP) return;
   const args = app.isPackaged ? [] : [path.resolve(__dirname, '..')];
-  if (process.platform === 'linux') {
-    // В AppImage process.execPath указывает во временную точку монтирования — запускаем сам файл .AppImage.
-    try { setLinuxAutostart(!!on, [process.env.APPIMAGE || process.execPath, ...args]); } catch { /* нет доступа к ~/.config */ }
-    return;
+  try {
+    if (process.platform === 'linux') {
+      // AppImage указывает на постоянный файл, а process.execPath — на точку монтирования.
+      setLinuxAutostart(!!on, [process.env.APPIMAGE || process.execPath, ...args]);
+    } else {
+      app.setLoginItemSettings({ openAtLogin: !!on, path: process.execPath, args });
+    }
+  } catch (error) {
+    throw new Error(`Не удалось настроить автозапуск Halo: ${error.message}`, { cause: error });
   }
-  app.setLoginItemSettings({ openAtLogin: !!on, path: process.execPath, args });
 }
 
 /**
@@ -1533,17 +1577,45 @@ function registerIpc() {
   handle('profile:scan', scanSubscriptions);
   handle('profile:remove', (id) => serial(async () => {
     if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
-    if (core.running && store.data.profiles.length === 1 && store.data.profiles[0].id === id) await disconnectNow();
+    const index = store.data.profiles.findIndex((profile) => profile.id === id);
+    if (index < 0) return;
+    const removed = store.data.profiles[index];
+    const previous = store.data.activeProfileId;
+    const beforePreferred = preferredSubscription;
+    const affectsActive = previous === id || previous === MERGED;
+    if (core.running && store.data.profiles.length === 1) await disconnectNow();
     store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
-    if (store.data.activeProfileId === id || (store.data.activeProfileId === MERGED && store.data.profiles.length < 2)) {
+    if (previous === id || (previous === MERGED && store.data.profiles.length < 2)) {
       store.data.activeProfileId = store.data.profiles[0]?.id || null;
+    }
+    if (preferredSubscription === id) preferredSubscription = null;
+    try {
+      if (affectsActive) {
+        await applyConfig();
+        await applySelectedNode();
+      }
+      store.save();
+    } catch (error) {
+      store.data.profiles.splice(index, 0, removed);
+      store.data.activeProfileId = previous;
+      preferredSubscription = beforePreferred;
+      const failures = [];
+      if (affectsActive) {
+        try {
+          await applyConfig();
+          await applySelectedNode();
+        } catch (restoreError) {
+          failures.push(restoreError.message);
+        }
+      }
+      try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+      broadcast();
+      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+      throw new Error(`Подписка не удалена: ${error.message}${reason}`, { cause: error });
     }
     delete subscriptionScores[id];
     notified.delete(`${id}:quota`);
     notified.delete(`${id}:expire`);
-    if (preferredSubscription === id) preferredSubscription = null;
-    store.save();
-    await applyConfig().catch(() => {});
     broadcast();
   }));
   handle('profile:select', (id) => serial(() => selectProfile(id)));
@@ -2077,7 +2149,8 @@ app.whenReady().then(async () => {
   tray.on('click', showWindow);
   updateTray();
 
-  syncLoginItem(store.data.settings.launchAtLogin);
+  try { syncLoginItem(store.data.settings.launchAtLogin); }
+  catch (error) { notify(APP_NAME, error.message); }
   refreshService()
     .catch(() => {})
     .then(() => process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
