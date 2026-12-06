@@ -6,6 +6,7 @@ const path = require('node:path');
 const { createWindowsProxy, createProxyLeaseStorage } = require('./windows-proxy.cjs');
 const { windowsTokenIsElevated } = require('./windows-admin.cjs');
 const { windowsProxyBypass, linuxProxySettings } = require('./system-proxy-settings.cjs');
+const { runningRows, installedRows } = require('./app-catalog.cjs');
 
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 
@@ -69,25 +70,10 @@ function relaunchAsAdmin(exePath, args) {
 async function runningProcesses() {
   if (process.platform !== 'win32') return [];
   const out = await run('powershell', [
-    '-NoProfile',
-    '-Command',
+    '-NoProfile', '-NonInteractive', '-Command',
     'Get-Process | Where-Object { $_.Path } | Select-Object -Property ProcessName,Path | ConvertTo-Json -Compress',
-  ]);
-  let list = [];
-  try {
-    list = JSON.parse(out);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(list)) list = [list];
-  const seen = new Map();
-  for (const p of list) {
-    const file = p.Path.split('\\').pop();
-    if (/^(svchost|conhost|RuntimeBroker|dllhost|sihost|ctfmon|smartscreen)\.exe$/i.test(file)) continue;
-    if (/\\Windows\\(System32|SysWOW64)\\/i.test(p.Path)) continue;
-    if (!seen.has(file.toLowerCase())) seen.set(file.toLowerCase(), { name: p.ProcessName, process: file, path: p.Path });
-  }
-  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+  ], 12000);
+  return runningRows(out);
 }
 
 /** Установленные программы из разделов Uninstall реестра: [{ name, process, path }]. */
@@ -97,21 +83,13 @@ async function installedApps() {
     "$keys = 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
     'Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.DisplayIcon -and -not $_.SystemComponent } | Select-Object DisplayName,DisplayIcon | ConvertTo-Json -Compress',
   ].join('; ');
-  let list = [];
+  let output;
   try {
-    list = JSON.parse(await run('powershell', ['-NoProfile', '-Command', script]));
-  } catch {
-    return [];
+    output = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 12000);
+  } catch (error) {
+    throw new Error('Не удалось получить установленные приложения Windows', { cause: error });
   }
-  if (!Array.isArray(list)) list = [list];
-  const seen = new Map();
-  for (const p of list) {
-    const exe = String(p.DisplayIcon).replace(/"/g, '').replace(/,\s*-?\d+$/, '').trim();
-    if (!/\.exe$/i.test(exe) || /unins\w*\.exe$|uninstall|setup|installer|install |vc_redist|update|service\.exe$|helper/i.test(exe)) continue;
-    const file = exe.split('\\').pop();
-    if (!seen.has(file.toLowerCase())) seen.set(file.toLowerCase(), { name: String(p.DisplayName).replace(/\s+\(?(x64|64-bit|x86)\)?$/i, ''), process: file, path: exe });
-  }
-  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return installedRows(output);
 }
 
 // Другие VPN/прокси-клиенты: если они работают, они перехватывают трафик мимо Halo.
