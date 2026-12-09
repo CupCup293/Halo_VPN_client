@@ -145,14 +145,26 @@ function ruleCategories(rule) {
 }
 
 /** Оставляет правила, все категории которых есть в базах (или базы ещё нет — тогда судить не о чем). */
+const LOCAL_NETWORKS = [
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
+  '::1/128', 'fc00::/7', 'fe80::/10',
+];
+
+function privateFallbackRules() {
+  return LOCAL_NETWORKS.map((cidr) => `${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},DIRECT,no-resolve`);
+}
+
 function filterRules(rules, geo) {
   const dropped = [];
-  const kept = rules.filter((r) => {
+  const kept = rules.flatMap((r) => {
+    if (r === 'GEOIP,private,DIRECT,no-resolve' && geo.geoip && !geo.geoip.has('private')) {
+      return privateFallbackRules();
+    }
     const missing = ruleCategories(r).filter((c) => geo[c.kind] && !geo[c.kind].has(c.code));
     if (missing.length) dropped.push(r);
-    return !missing.length;
+    return missing.length ? [] : [r];
   });
   return { rules: kept, dropped };
 }
 
-module.exports = { readCodes, available, dropForeign, restoreBackup, filterRules, ruleCategories, REQUIRED };
+module.exports = { readCodes, available, dropForeign, restoreBackup, filterRules, ruleCategories, privateFallbackRules, REQUIRED };

@@ -17,13 +17,14 @@ const { MERGED, mergedSubscription, shortlist, rankSubscriptions } = require('./
 const { effectiveRules, automaticProfile, previewChanges, snapshot, readExport, availableExe } = require('./routing-profiles.cjs');
 const { localDay, sampleTraffic, trafficTotals } = require('./traffic-usage.cjs');
 const { ServiceClient } = require('./service.cjs');
+const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
 const { Updater, repoFromPackage } = require('./updater.cjs');
 const validate = require('./validate.cjs');
 const geodata = require('./geodata.cjs');
 const { geoFetch } = require('./geo-fetch.cjs');
 const { buildBasicConfig } = require('./geo-basic.cjs');
-const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, MANIFEST } = require('./geo-update.cjs');
+const { updateGeo, filterNameserverPolicy, installBundledGeo, selectGeo, latestManifest, manifestRetryMessage, MANIFEST } = require('./geo-update.cjs');
 const pkg = require('../package.json');
 
 const isDev = !!process.env.VITE_DEV;
@@ -56,6 +57,7 @@ let installedGeo = null;
 let runningWithoutGeo = false;
 let bundledGeoFailed = false;
 let geoCheckedAt = 0;
+let geoRetryAt = 0;
 let crashRecoveryAttempt = 0;
 const CRASH_RETRY_DELAYS = [1000, 3000, 10000];
 let serviceInfo = { installed: false, running: false, outdated: false };
@@ -125,7 +127,7 @@ function publicState() {
     geo: {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
       reason: installedGeo?.reason || null, waitingReconnect: connected && installedGeo && core.geoDir !== installedGeo.dir,
-      updating: geoState.updating, error: geoState.error, bundled: bundledGeo(),
+      updating: geoState.updating, error: geoState.error, diagnostic: geoState.diagnostic, bundled: bundledGeo(),
       unavailable: geoUnavailable(), basicActive: connected && runningWithoutGeo,
     },
     coreVersion: 'mihomo 1.19',
@@ -278,11 +280,16 @@ function geoNetworkFetch() {
 /** Загружает комплект для следующего подключения, сохраняя текущую сессию. */
 function refreshGeo({ initial = false, bundledOnly = false } = {}) {
   if (geoRun) return geoRun;
+  if (!initial && Date.now() < geoRetryAt) {
+    return Promise.reject(new Error(manifestRetryMessage(geoRetryAt)));
+  }
   geoState = { updating: true, error: null };
   broadcast();
   geoRun = (async () => {
+    let current;
+    let manifestError;
     try {
-      const current = await selectGeo(geoRoot());
+      current = await selectGeo(geoRoot());
       const options = { binPath: core.binPath, inUse: core.geoDir };
       if (initial && current) {
         installedGeo = current;
@@ -297,18 +304,22 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
       } else {
         const fetchGeo = await geoNetworkFetch();
         const manifest = initial ? MANIFEST : await latestManifest(fetchGeo, current?.manifest).catch((error) => {
+          if (Number.isFinite(error.retryAt)) geoRetryAt = error.retryAt;
           if (current) throw error;
+          manifestError = error;
           return MANIFEST;
         });
+        if (!initial && !manifestError) geoRetryAt = 0;
         installedGeo = current?.version === manifest.version ? current
           : await updateGeo(geoRoot(), fetchGeo, { ...options, manifest });
       }
       geoCheckedAt = Date.now();
-      geoState = { updating: false, error: null };
+      geoState = { updating: false, error: manifestError ? `${manifestError.message} Используется проверенный комплект из версии Halo.` : null, diagnostic: manifestError?.geoDiagnostic };
       return { updated: installedGeo.dir === current?.dir ? [] : ['GeoIP.dat', 'GeoSite.dat'] };
     } catch (error) {
-      geoState = { updating: false, error: error.message };
-      throw error;
+      const message = current ? `${error.message} Установленные геобазы сохранены.` : error.message;
+      geoState = { updating: false, error: message, diagnostic: error.geoDiagnostic };
+      throw new Error(message, { cause: error });
     }
   })().finally(() => { geoRun = null; broadcast(); });
   return geoRun;
@@ -316,7 +327,7 @@ function refreshGeo({ initial = false, bundledOnly = false } = {}) {
 
 let geoAttemptAt = 0;
 function scheduledGeoUpdate() {
-  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP) return;
+  if (!store.data.settings.autoUpdateLists || process.env.HALO_SNAP || Date.now() < geoRetryAt) return;
   if (Date.now() - Math.max(geoCheckedAt, installedGeo?.updatedAt || 0) < 23 * 3600e3) return;
   // После неудачи не перекачиваем ~100 МБ каждый час: повтор не чаще раза в 3 часа.
   if (Date.now() - geoAttemptAt < 3 * 3600e3) return;
@@ -1761,39 +1772,25 @@ function registerIpc() {
     app.quit();
   });
   handle('service:info', refreshService);
-  handle('service:install', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const wasConnected = connected;
-    if (wasConnected && core.viaService) await disconnect();
-    try {
-      await service.install();
-    } finally {
-      await refreshService();
-    }
-    if (wasConnected && !connected) await connect();
+  const serviceActions = createServiceActions({
+    queue: serial,
+    assertWindows: () => {
+      if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
+    },
+    cancelReconnect: () => { autoConnectGeneration++; crashRecoveryAttempt = 0; },
+    connected: () => connected,
+    viaService: () => core.viaService,
+    disconnect: disconnectNow,
+    connect: connectNow,
+    readInfo: () => service.info(),
+    install: () => service.install(),
+    uninstall: () => service.uninstall(),
+    refresh: refreshService,
+    setTun: () => setSettingsNow({ tun: true }),
   });
-  handle('service:enable-tun', async () => {
-    if (process.platform !== 'win32') throw new Error('Служба Halo доступна в Windows');
-    const restart = connected;
-    try {
-      const info = await service.info();
-      if (!info.running || info.outdated) {
-        if (restart && core.viaService) await disconnect();
-        await service.install();
-      }
-      if (connected) await disconnect();
-      await setSettings({ tun: true });
-      if (restart) await connect();
-    } finally { await refreshService(); }
-  });
-  handle('service:uninstall', async () => {
-    if (connected && core.viaService) await disconnect();
-    try {
-      await service.uninstall();
-    } finally {
-      await refreshService();
-    }
-  });
+  handle('service:install', serviceActions.install);
+  handle('service:enable-tun', serviceActions.enableTun);
+  handle('service:uninstall', serviceActions.uninstall);
   handle('open:external', (url) => {
     const safe = validate.externalUrl(url);
     if (!safe) throw new Error('Эту ссылку нельзя открыть');

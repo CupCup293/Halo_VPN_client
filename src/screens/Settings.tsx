@@ -3,9 +3,10 @@ import { useEffect, useRef, useState } from 'react';
 import { Card, Collapse, Segmented, Toggle } from '../components/ui';
 import { useHalo } from '../store';
 import { halo, type UpdateState } from '../api';
+import { geoDiagnosticReport } from '../geo-diagnostics';
 
 export function Settings() {
-  const { state, run } = useHalo();
+  const { state, run, toast } = useHalo();
   const [port, setPort] = useState<string | null>(null);
   const [doh, setDoh] = useState<string | null>(null);
   if (!state) return null;
@@ -13,6 +14,15 @@ export function Settings() {
   const set = (p: object) => run('settings:set', p);
   const windows = (state.platform ?? 'win32') === 'win32';
   const geoHint = state.geo?.waitingReconnect ? 'Переподключите VPN, чтобы применить геобазы.' : 'Загрузите геобазы отдельно ниже.';
+  const geoReport = state.geo?.diagnostic ? geoDiagnosticReport(state.geo.diagnostic, state.version ?? "—", state.geo.version) : '';
+  const copyGeoReport = async () => {
+    try {
+      await halo.call<void>('clipboard:write', geoReport);
+      toast('Отчёт скопирован');
+    } catch {
+      toast('Не удалось скопировать отчёт');
+    }
+  };
 
   return (
     <div className="screen">
@@ -131,6 +141,14 @@ export function Settings() {
                 {state.geo?.updating ? <span className="spinner" /> : null} Обновить сейчас
               </button>
             </Row>
+            {geoReport && (
+              <Row title="Диагностика обновления геобаз">
+                <div className="col gap">
+                  <pre className="muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{geoReport}</pre>
+                  <button className="btn sm" onClick={copyGeoReport}>Копировать отчёт</button>
+                </div>
+              </Row>
+            )}
             <Row title="Обновлять списки ежедневно">
               <Toggle on={s.autoUpdateLists} onChange={(autoUpdateLists) => set({ autoUpdateLists })} />
             </Row>

@@ -104,3 +104,24 @@ test('sing-box: VMess TLS parameters survive independently of the selected trans
   assert.equal(proxies[1].tls, undefined);
   assert.equal(proxies[1].servername, undefined);
 });
+
+test('Clash subscriptions in JSON retain their proxy list and reject disallowed node types', () => {
+  const { proxies, format } = parseSubscription(JSON.stringify({ proxies: [
+    { name: 'JSON node', server: 'node.example', port: '8443', type: 'ss', cipher: 'aes-128-gcm', password: 'test' },
+    { name: 'Not a proxy', server: 'node.example', port: 443, type: 'direct' },
+  ] }));
+  assert.equal(format, 'Clash JSON');
+  assert.deepEqual(proxies.map(({ name, port }) => [name, port]), [['JSON node', 8443]]);
+});
+
+test('incomplete VMess and VLESS nodes do not survive import alongside valid nodes', () => {
+  const body = [
+    'proxies:',
+    "  - {name: missing-id, type: vmess, server: vm.example, port: 443}",
+    "  - {name: blank-id, type: vless, server: vl.example, port: 443, uuid: ' '}",
+    '  - {name: numeric-id, type: vless, server: vl.example, port: 443, uuid: 1234}',
+    "  - {name: good-id, type: vmess, server: vm.example, port: 443, uuid: '11111111-2222-4333-8444-555555555555'}",
+    "  - {name: normal, type: ss, server: ss.example, port: 443, cipher: aes-128-gcm, password: 'test'}",
+  ].join('\n');
+  assert.deepEqual(parseSubscription(body).proxies.map((p) => p.name), ['good-id', 'normal']);
+});

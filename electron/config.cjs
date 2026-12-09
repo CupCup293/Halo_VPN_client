@@ -79,10 +79,18 @@ function withAction(matcher, action) {
   return `${matcher},${action}`;
 }
 
-function andProcess(processName, matcher) {
-  const clean = matcher.replace(/,no-resolve$/, '');
-  return `AND,((PROCESS-NAME,${processName}),(${clean})),${VPN}`;
+function vpnMatchRules(matcher, processName) {
+  // A VPN target without UDP support is skipped by mihomo. A matching
+  // policy must not accidentally continue into an unrelated direct route.
+  const conditions = processName
+    ? [`PROCESS-NAME,${processName}`, matcher.replace(/,no-resolve$/, '')]
+    : [matcher];
+  const and = (parts, action) => `AND,(${parts.map((part) => `(${part})`).join(',')}),${action}`;
+  const primary = processName ? and(conditions, VPN) : withAction(matcher, VPN);
+  return [primary, and(['NETWORK,UDP', ...conditions], 'REJECT')];
 }
+
+const vpnDefaultRules = () => [`NETWORK,UDP,${VPN}`, 'NETWORK,UDP,REJECT', `MATCH,${VPN}`];
 
 function uniqueNames(proxies) {
   const used = new Set([VPN, AUTO, MAIN_RESERVE, ...Object.values(UPLINKS), 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
@@ -138,7 +146,8 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
 
   // 3. Личные исключения по сайтам.
   for (const site of userSites) {
-    if (ACTION[site.action]) rules.push(`DOMAIN-SUFFIX,${site.domain},${ACTION[site.action]}`);
+    if (site.action === 'vpn') rules.push(...vpnMatchRules(`DOMAIN-SUFFIX,${site.domain}`));
+    else if (ACTION[site.action]) rules.push(`DOMAIN-SUFFIX,${site.domain},${ACTION[site.action]}`);
   }
 
   // 4. Блокировка рекламы.
@@ -148,9 +157,9 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
   const ruleApps = appRules.filter((r) => r.action === 'rules').map((r) => r.process);
   const routeToVpn = (matcher) => {
     if (s.otherApps === 'direct') {
-      for (const app of ruleApps) rules.push(andProcess(app, matcher));
+      for (const app of ruleApps) rules.push(...vpnMatchRules(matcher, app));
     } else {
-      rules.push(withAction(matcher, VPN));
+      rules.push(...vpnMatchRules(matcher));
     }
   };
 
@@ -165,17 +174,17 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
     rules.push('MATCH,DIRECT');
   } else if (s.mode === 'except-ru') {
     // Заблокированное в РФ — в VPN даже на русских доменах, потом всё российское напрямую.
-    rules.push(`GEOSITE,ru-blocked,${VPN}`, 'GEOSITE,ru-available-only-inside,DIRECT');
+    rules.push(...vpnMatchRules('GEOSITE,ru-blocked'), 'GEOSITE,ru-available-only-inside,DIRECT');
     ruServices();
     rules.push('GEOSITE,category-ru,DIRECT', 'DOMAIN-SUFFIX,ru,DIRECT', 'DOMAIN-SUFFIX,su,DIRECT', 'DOMAIN-SUFFIX,xn--p1ai,DIRECT', 'GEOIP,RU,DIRECT');
     if (s.otherApps === 'direct') {
-      for (const app of ruleApps) rules.push(`PROCESS-NAME,${app},${VPN}`);
+      for (const app of ruleApps) rules.push(...appVpnRules(app));
       rules.push('MATCH,DIRECT');
     } else {
-      rules.push(`MATCH,${VPN}`);
+      rules.push(...vpnDefaultRules());
     }
   } else if (s.mode === 'global') {
-    rules.push(`MATCH,${VPN}`);
+    rules.push(...vpnDefaultRules());
   } else {
     rules.push('MATCH,DIRECT');
   }

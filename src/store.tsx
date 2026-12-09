@@ -112,9 +112,14 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   }, [setScopedDelays]);
 
   useEffect(() => {
-    halo.call<State>('state:get').then(setState);
+    let disposed = false;
+    let receivedState = false;
     const offs = [
-      halo.onState(setState),
+      halo.onState((next) => {
+        if (disposed) return;
+        receivedState = true;
+        setState(next);
+      }),
       halo.onDelay((d) => setScopedDelays(scopeFor(d.profileId, d.connectedAt), (prev) => ({ ...prev, [d.name]: d.delay }))),
       halo.onTraffic((t) => {
         setTraffic(t);
@@ -124,7 +129,16 @@ export function HaloProvider({ children }: { children: ReactNode }) {
       // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
       halo.onUpdate?.((update: UpdateState) => setState((s) => (s ? { ...s, update } : s))) ?? (() => {}),
     ];
-    return () => offs.forEach((f) => f());
+    // A startup snapshot can resolve after a newer push. Never overwrite it.
+    halo.call<State>('state:get').then((snapshot) => {
+      if (!disposed && !receivedState) setState(snapshot);
+    }).catch((error: unknown) => {
+      if (!disposed && !receivedState) toast(error instanceof Error ? error.message : 'Не удалось загрузить состояние Halo');
+    });
+    return () => {
+      disposed = true;
+      offs.forEach((f) => f());
+    };
   }, [toast, adminAction, setScopedDelays]);
 
   useEffect(() => {

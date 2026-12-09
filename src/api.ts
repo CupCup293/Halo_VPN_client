@@ -150,6 +150,17 @@ export interface IpInfo {
   code: string;
 }
 
+export interface GeoDiagnostic {
+  stage: 'revision' | 'geoip' | 'geosite';
+  host: string;
+  checkedAt: number;
+  reason: 'rate-limit' | 'denied' | 'http' | 'timeout' | 'network' | 'invalid';
+  status?: number;
+  retryAt?: number;
+  remaining?: number;
+  code?: string;
+}
+
 export interface State {
   profiles: Profile[];
   activeProfileId: string | null;
@@ -167,7 +178,7 @@ export interface State {
   platform?: string;
   update?: UpdateState | null;
   /** Списки блокировок (гео-базы): когда обновлены, идёт ли обновление, последняя ошибка. */
-  geo?: { updatedAt: number | null; updating: boolean; error: string | null; bundled?: boolean; version?: string | null; reason?: string | null; waitingReconnect?: boolean; unavailable?: boolean; basicActive?: boolean };
+  geo?: { updatedAt: number | null; updating: boolean; error: string | null; diagnostic?: GeoDiagnostic; bundled?: boolean; version?: string | null; reason?: string | null; waitingReconnect?: boolean; unavailable?: boolean; basicActive?: boolean };
   coreVersion: string;
   service: ServiceInfo;
   conflicts: Conflict[];
