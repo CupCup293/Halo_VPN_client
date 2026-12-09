@@ -1,7 +1,7 @@
 // Подписки: карточки с остатком трафика и сроком, импорт ссылкой, автообновление.
 import { AnimatePresence, motion } from 'framer-motion';
 import { useState } from 'react';
-import type { Profile } from '../api';
+import { halo, type Profile } from '../api';
 import { Card, Flag, Icon, Toggle, itemVariants, listVariants } from '../components/ui';
 import { useHalo } from '../store';
 import { countryCode, formatBytes, formatDate, protocolLabel, timeAgo } from '../util';
@@ -181,8 +181,12 @@ function ProfileCard({
   }
 
   async function copyLink() {
-    await run('clipboard:write', p.url);
-    toast('Ссылка подписки скопирована');
+    try {
+      await halo.call<void>('clipboard:write', p.url);
+      toast('Ссылка подписки скопирована');
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'Не удалось скопировать ссылку подписки');
+    }
   }
 
   return (
@@ -207,7 +211,8 @@ function ProfileCard({
           ) : (
             <b
               className="profile-name ellipsis"
-              title="Дважды щёлкните, чтобы переименовать"
+              title={p.merged ? undefined : 'Дважды щёлкните, чтобы переименовать'}
+              onClick={(e) => { if (!p.merged) e.stopPropagation(); }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 if (!p.merged) setRenaming({ id: p.id, name: p.name });
