@@ -95,11 +95,16 @@ class ServiceClient {
     });
   }
 
-  /** Служба отвечает и говорит на нашем протоколе — можно запускать ядро через неё. */
+  compatible(status) {
+    if (this.coreHash === null) this.coreHash = sha256(this.corePath);
+    return status.version === SERVICE_VERSION && (!this.coreHash || status.coreHash === this.coreHash);
+  }
+
+  /** Не запускаем устаревшее ядро службы под новым клиентом. */
   async ready() {
     try {
       const s = await this.request('status', { since: Number.MAX_SAFE_INTEGER }, 1500);
-      return s.version === SERVICE_VERSION;
+      return this.compatible(s);
     } catch {
       return false;
     }
@@ -121,8 +126,7 @@ class ServiceClient {
     if (!installed) return { installed: false, running: false, outdated: false };
     try {
       const s = await this.request('status', { since: Number.MAX_SAFE_INTEGER }, 1500);
-      if (this.coreHash === null) this.coreHash = sha256(this.corePath);
-      const outdated = s.version !== SERVICE_VERSION || (!!this.coreHash && s.coreHash !== this.coreHash);
+      const outdated = !this.compatible(s);
       return { installed, running: true, outdated };
     } catch (e) {
       return { installed, running: false, outdated: false, error: e.code === 'ENOENT' ? 'служба не запущена' : e.message };
