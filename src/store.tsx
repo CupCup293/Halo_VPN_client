@@ -13,8 +13,6 @@ interface Toast {
 
 interface Ctx {
   state: State | null;
-  traffic: Traffic;
-  history: { down: number[]; up: number[] };
   screen: Screen;
   go: (s: Screen) => void;
   toasts: Toast[];
@@ -64,8 +62,6 @@ function applyDelaySamples(previous: DelayCache, scope: string, samples: Iterabl
 
 export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
-  const [traffic, setTraffic] = useState<Traffic>({ up: 0, down: 0 });
-  const [history, setHistory] = useState<{ down: number[]; up: number[] }>({ down: [], up: [] });
   const [screen, setScreen] = useState<Screen>(() => SCREENS.find((candidate) => location.hash === `#${candidate}`) ?? 'home');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const scope = scopeFor(state?.activeProfileId, state?.connectedAt, state?.proxyRevision);
@@ -188,10 +184,6 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         if (!previous || (previous[2] ?? 0) <= at) queuedDelays.set(d.name, [d.name, d.delay, at]);
         if (pendingDelay === null) pendingDelay = setTimeout(flushDelay, 32);
       }),
-      halo.onTraffic((t) => {
-        setTraffic(t);
-        setHistory((h) => ({ down: [...h.down, t.down].slice(-HISTORY), up: [...h.up, t.up].slice(-HISTORY) }));
-      }),
       halo.onError((e) => toast(e.message, actionForError(e.code))),
       // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
       halo.onUpdate?.((update: UpdateState) => {
@@ -222,22 +214,51 @@ export function HaloProvider({ children }: { children: ReactNode }) {
   }, [toast, actionForError, applySamples]);
 
   useEffect(() => {
-    if (!state?.connected) {
-      setTraffic({ up: 0, down: 0 });
-      setHistory({ down: [], up: [] });
-      return;
-    }
+    if (!state?.connected) return;
     refreshProxies();
     const t = setInterval(refreshProxies, 5000);
     return () => clearInterval(t);
   }, [state?.connected, state?.activeProfileId, state?.connectedAt, state?.proxyRevision, refreshProxies]);
 
-  const value: Ctx = { state, traffic, history, screen, go: setScreen, toasts, toast, closeToast, run, delays, recordDelays, currentNode, refreshProxies };
-  return <HaloCtx.Provider value={value}>{children}</HaloCtx.Provider>;
+  const value: Ctx = { state, screen, go: setScreen, toasts, toast, closeToast, run, delays, recordDelays, currentNode, refreshProxies };
+  return (
+    <HaloCtx.Provider value={value}>
+      <TrafficProvider scope={state?.connected ? state.connectedAt : null}>{children}</TrafficProvider>
+    </HaloCtx.Provider>
+  );
 }
 
 export function useHalo() {
   const c = useContext(HaloCtx);
   if (!c) throw new Error('useHalo вне HaloProvider');
   return c;
+}
+
+const emptyTraffic = {
+  traffic: { up: 0, down: 0 } as Traffic,
+  history: { down: [] as number[], up: [] as number[] },
+};
+const TrafficCtx = createContext(emptyTraffic);
+
+// Keep the app subtree stable when only the speed counters change.
+function TrafficProvider({ scope, children }: { scope: number | null; children: ReactNode }) {
+  const [sample, setSample] = useState<(typeof emptyTraffic & { scope: number }) | null>(null);
+  useEffect(() => {
+    setSample(null);
+    if (scope === null) return;
+    return halo.onTraffic((traffic) => {
+      setSample((previous) => {
+        const { history } = previous?.scope === scope ? previous : emptyTraffic;
+        return { scope, traffic, history: {
+          down: [...history.down.slice(1 - HISTORY), traffic.down],
+          up: [...history.up.slice(1 - HISTORY), traffic.up],
+        } };
+      });
+    });
+  }, [scope]);
+  return <TrafficCtx.Provider value={sample?.scope === scope ? sample : emptyTraffic}>{children}</TrafficCtx.Provider>;
+}
+
+export function useTraffic() {
+  return useContext(TrafficCtx);
 }

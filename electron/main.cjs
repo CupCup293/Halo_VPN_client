@@ -624,8 +624,10 @@ function refreshAppNetwork(changedProcess) {
     const rules = effective.filter(hasNetworkRule);
     const previous = uplinks;
     const previousAdapters = adapters;
-    const nextAdapters = await currentAdapters();
-    const next = bestUplinks(nextAdapters);
+    // Simple app edits need no PowerShell inventory. Periodic checks still refresh all adapters.
+    const reuseAdapters = changedProcess && rules.length === 0;
+    const nextAdapters = reuseAdapters ? previousAdapters : await currentAdapters();
+    const next = reuseAdapters ? previous : bestUplinks(nextAdapters);
     const key = (adapter) => adapter && `${adapter.adapterId}/${adapter.id}/${adapter.interfaceName}`;
     const changed = (kind) => key(previous[kind]) !== key(next[kind]);
     const events = [];
@@ -644,7 +646,7 @@ function refreshAppNetwork(changedProcess) {
       }
     }
     if (changedProcess) pendingAppConnections.add(changedProcess.toLowerCase());
-    const adaptersChanged = JSON.stringify(previousAdapters) !== JSON.stringify(nextAdapters);
+    const adaptersChanged = !reuseAdapters && JSON.stringify(previousAdapters) !== JSON.stringify(nextAdapters);
     adapters = nextAdapters;
     uplinks = next;
     const oldDecisions = decisions;

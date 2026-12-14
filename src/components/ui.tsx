@@ -1,6 +1,6 @@
 // Общие элементы интерфейса: иконки, переключатель, сегменты, флаг, график.
 import { motion, AnimatePresence } from 'framer-motion';
-import { useId, type ComponentType, type ReactNode } from 'react';
+import { useRef, useState, type ComponentType, type ReactNode } from 'react';
 import * as Flags from 'country-flag-icons/react/3x2';
 import { countryCode } from '../util';
 
@@ -80,21 +80,43 @@ export function Segmented<T extends string>({
   onChange,
   size = 'md',
   accent,
+  allowReselect,
 }: {
   value: T;
   options: { value: T; label: string; disabled?: boolean; title?: string }[];
-  onChange: (v: T) => void;
+  onChange: (v: T) => unknown;
+  allowReselect?: boolean;
   size?: 'sm' | 'md';
   accent?: boolean;
 }) {
-  const id = useId();
+  const [pending, setPending] = useState<T | null>(null);
+  const latest = useRef<T | null>(null);
+  const request = useRef<Promise<unknown> | null>(null);
+  async function select(next: T) {
+    if (latest.current === next || (!allowReselect && latest.current === null && next === value)) return;
+    const result = onChange(next);
+    if (!(result instanceof Promise)) return;
+    request.current = result;
+    latest.current = next;
+    setPending(next);
+    try {
+      await result;
+    } finally {
+      if (latest.current === next && request.current === result) {
+        request.current = null;
+        latest.current = null;
+        setPending(null);
+      }
+    }
+  }
   return (
-    <div className={`segmented ${size}`} title={options.find((option) => option.disabled)?.title}>
+    <div aria-busy={pending !== null} className={`segmented ${size}`} title={options.find((option) => option.disabled)?.title}>
       {options.map((o) => (
-        <button key={o.value} className={o.value === value ? 'active' : ''} disabled={o.disabled} title={o.title}
-          style={o.disabled ? { opacity: 0.45 } : undefined} onClick={() => onChange(o.value)}>
+        <button key={o.value} className={o.value === value ? 'active' : ''} disabled={o.disabled} aria-pressed={o.value === value}
+          data-pending={pending === o.value || undefined} title={pending === o.value ? 'Применяется…' : o.title}
+          style={o.disabled ? { opacity: 0.45 } : undefined} onClick={() => void select(o.value)}>
           {o.value === value && (
-            <motion.span layoutId={`seg-${id}`} className={`thumb ${accent ? 'accent' : ''}`} transition={{ type: 'spring', stiffness: 500, damping: 36 }} />
+            <span className={`thumb ${accent ? 'accent' : ''}`} />
           )}
           <span className="label">{o.label}</span>
         </button>

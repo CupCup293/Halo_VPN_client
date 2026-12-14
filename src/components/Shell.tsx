@@ -1,7 +1,7 @@
 // Каркас окна: заголовок, боковое меню, строка состояния.
 import { motion } from 'framer-motion';
 import { halo } from '../api';
-import { useHalo, type Screen } from '../store';
+import { useHalo, useTraffic, type Screen } from '../store';
 import { formatBytes, formatSpeed, cleanName } from '../util';
 import { Icon } from './ui';
 
@@ -73,7 +73,8 @@ export function Sidebar() {
 }
 
 export function StatusBar() {
-  const { state, traffic, currentNode, delays } = useHalo();
+  const { traffic } = useTraffic();
+  const { state, currentNode, delays } = useHalo();
   const down = formatSpeed(traffic.down);
   const up = formatSpeed(traffic.up);
   const s = state?.settings;

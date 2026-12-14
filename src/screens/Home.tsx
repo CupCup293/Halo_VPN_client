@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useRef, useState } from 'react';
 import type { IpInfo, Mode, Profile } from '../api';
 import { Card, Flag, Icon, Segmented, Sparkline, itemVariants, listVariants } from '../components/ui';
-import { useHalo } from '../store';
+import { useHalo, useTraffic } from '../store';
 import { cleanName, delayClass, formatDuration, formatSpeed, protocolLabel } from '../util';
 
 const MODES: { value: Mode; label: string }[] = [
@@ -47,7 +47,7 @@ function pickQuickNodes(nodes: Servers, delays: Record<string, number>): Servers
 }
 
 export function Home() {
-  const { state, run, traffic, history, currentNode, delays, go, toast, refreshProxies } = useHalo();
+  const { state, run, currentNode, delays, go, toast, refreshProxies } = useHalo();
   const [powerAction, setPowerAction] = useState<'connect' | 'disconnect' | null>(null);
   const powerInFlight = useRef(false);
   const [now, setNow] = useState(Date.now());
@@ -107,8 +107,6 @@ export function Home() {
   const profile = state.profiles.find((p) => p.id === state.activeProfileId);
   const node = profile?.nodes.find((n) => n.name === currentNode);
   const vpnApps = state.appRules.filter((r) => r.action === 'vpn').length;
-  const down = formatSpeed(traffic.down);
-  const up = formatSpeed(traffic.up);
 
   const nodes = profile?.nodes ?? NO_SERVERS;
   if (quickCache.current?.nodes !== nodes || quickCache.current.delays !== delays) {
@@ -162,7 +160,7 @@ export function Home() {
           {s.tun ? 'TUN' : s.systemProxy ? 'Системный прокси' : `Порт ${s.mixedPort}`}
           {vpnApps ? ` · ${vpnApps} прил. через VPN` : ''}
         </span>
-        <Segmented value={effectiveMode} options={MODES.map((option) => state.geo?.unavailable && option.value !== 'global'
+        <Segmented allowReselect={s.mode !== effectiveMode} value={effectiveMode} options={MODES.map((option) => state.geo?.unavailable && option.value !== 'global'
           ? { ...option, disabled: true, title: geoHint } : option)} onChange={(mode) => run('settings:set', { mode })} />
       </header>
 
@@ -265,29 +263,7 @@ export function Home() {
         </Card>
 
         <div className="home-right">
-          <Card delay={0.05}>
-            <div className="row-between">
-              <b className="sub">Скорость</b>
-              <span className="muted">последние 60 с</span>
-            </div>
-            <div className="speed-row">
-              <div>
-                <span className="accent">↓ Загрузка</span>
-                <span className="mono big">
-                  {down.value}
-                  <span className="muted"> {down.unit}</span>
-                </span>
-              </div>
-              <div>
-                <span className="orange">↑ Отдача</span>
-                <span className="mono big">
-                  {up.value}
-                  <span className="muted"> {up.unit}</span>
-                </span>
-              </div>
-            </div>
-            <Sparkline down={history.down} up={history.up} height={60} />
-          </Card>
+          <SpeedCard />
 
           <Card delay={0.1} className="grow-card">
             <b className="sub">Быстрые тесты</b>
@@ -390,5 +366,36 @@ function TestTile({ icon, label, value, onClick, busy }: { icon: string; label: 
       </div>
       {onClick && (busy ? <span className="spinner" /> : <span className="muted">▶</span>)}
     </motion.button>
+  );
+}
+
+function SpeedCard() {
+  const { traffic, history } = useTraffic();
+  const down = formatSpeed(traffic.down);
+  const up = formatSpeed(traffic.up);
+  return (
+    <Card delay={0.05}>
+      <div className="row-between">
+        <b className="sub">Скорость</b>
+        <span className="muted">последние 60 с</span>
+      </div>
+      <div className="speed-row">
+        <div>
+          <span className="accent">↓ Загрузка</span>
+          <span className="mono big">
+            {down.value}
+            <span className="muted"> {down.unit}</span>
+          </span>
+        </div>
+        <div>
+          <span className="orange">↑ Отдача</span>
+          <span className="mono big">
+            {up.value}
+            <span className="muted"> {up.unit}</span>
+          </span>
+        </div>
+      </div>
+      <Sparkline down={history.down} up={history.up} height={60} />
+    </Card>
   );
 }

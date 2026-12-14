@@ -262,3 +262,63 @@ test('prefilled clipboard links retain separators in the single-line input', asy
   await input.props.onFocus();
   assert.deepEqual(stateWrites.filter(([index]) => index === 0), [[0, 'https://example.test/one https://example.test/two']]);
 });
+
+test('traffic samples retain 60 points, isolate sessions and unsubscribe on disconnect', () => {
+  let sample = null, effect, listener, cleanup;
+  const react = {
+    createContext: () => ({}),
+    useState: () => [sample, (v) => { sample = typeof v === 'function' ? v(sample) : v; }],
+    useEffect: (fn) => { effect = fn; },
+  };
+  const halo = { onTraffic(fn) { listener = fn; return () => { listener = null; }; } };
+  const { TrafficProvider } = load('src/store.tsx', { react, './api': { halo } }, '\nexport { TrafficProvider };');
+  const render = (scope) => TrafficProvider({ scope, children: null }).props.value;
+  render(1);
+  cleanup = effect();
+  for (let i = 1; i <= 65; i++) listener({ down: i, up: 2 * i });
+  assert.equal(render(1).history.down.length, 60);
+  assert.equal(render(1).history.up[0], 12);
+  assert.equal(render(1).traffic.down, 65);
+  assert.deepEqual(render(2).history.down, []);
+  cleanup();
+  cleanup = effect();
+  listener({ down: 8, up: 4 });
+  assert.deepEqual(render(2).history.down, [8]);
+  assert.equal(render(null).traffic.up, 0);
+  cleanup();
+  effect();
+  assert.equal(listener, null);
+});
+
+test('routing buttons indicate slow changes, suppress duplicates and ignore stale completions', async () => {
+  const refs = [];
+  let cursor, pending = null;
+  const react = {
+    useRef(initial) { return refs[cursor++] ||= { current: initial }; },
+    useState() { return [pending, (next) => { pending = next; }]; },
+  };
+  const { Segmented } = load('src/components/ui.tsx', {
+    react, 'framer-motion': {}, 'country-flag-icons/react/3x2': {}, '../util': {},
+  });
+  const calls = [];
+  const options = ['blocked', 'except-ru', 'global'].map((value) => ({ value, label: value }));
+  function render() {
+    cursor = 0;
+    return Segmented({ value: 'blocked', options, onChange: (value) =>
+      new Promise((resolve) => calls.push({ value, resolve })) }).props.children.map((el) => el.props);
+  }
+  render()[0].onClick();
+  render()[1].onClick();
+  render()[1].onClick();
+  assert.equal(render()[1]['data-pending'], true);
+  assert.equal(render()[0]['aria-pressed'], true);
+  render()[2].onClick();
+  assert.deepEqual(calls.map((c) => c.value), ['except-ru', 'global']);
+  calls[0].resolve(true);
+  await tick();
+  assert.equal(render()[2]['data-pending'], true);
+  calls[1].resolve(undefined);
+  await tick();
+  assert.equal(pending, null);
+  assert.equal(render()[0]['aria-pressed'], true);
+});

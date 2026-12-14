@@ -4,11 +4,11 @@ import { useEffect, useState } from 'react';
 import { halo, type Connection } from '../api';
 import { Card, Icon, Sparkline } from '../components/ui';
 import { RouteDetails, routeLabel } from '../components/RouteDetails';
-import { useHalo } from '../store';
+import { useHalo, useTraffic } from '../store';
 import { cleanName, formatBytes } from '../util';
 
 export function Connections() {
-  const { state, run, history, go, toast } = useHalo();
+  const { state, run, go, toast } = useHalo();
   const scope = state?.connected ? state.connectedAt : null;
   const [snapshot, setSnapshot] = useState<{ scope: number; list: Connection[]; up: number; down: number } | null>(null);
   const [failedScope, setFailedScope] = useState<number | null>(null);
@@ -70,8 +70,7 @@ export function Connections() {
   }, [scope]);
 
   const query = q.trim().toLowerCase();
-  const shown = list.filter((c) => !query || [c.metadata.host, c.metadata.destinationIP, c.metadata.process, c.process]
-    .some((value) => value?.toLowerCase().includes(query))).slice(0, 200);
+  const shown = visibleConnections(list, query);
 
   return (
     <div className="screen">
@@ -97,7 +96,7 @@ export function Connections() {
             Всего ↓ {formatBytes(totals.down)} · ↑ {formatBytes(totals.up)}
           </span>
         </div>
-        <Sparkline down={history.down} up={history.up} height={110} />
+        <TrafficGraph />
       </Card>
 
       <div className="card list-card grow-card scroll">
@@ -159,4 +158,23 @@ export function Connections() {
       </div>
     </div>
   );
+}
+
+function TrafficGraph() {
+  const { history } = useTraffic();
+  return <Sparkline down={history.down} up={history.up} height={110} />;
+}
+
+function visibleConnections(list: Connection[], query: string) {
+  if (!query) return list.slice(0, 200);
+  const matches = (value?: string) => value?.toLowerCase().includes(query);
+  const shown: Connection[] = [];
+  for (const c of list) {
+    if (matches(c.metadata.host) || matches(c.metadata.destinationIP) ||
+        matches(c.metadata.process) || matches(c.process)) {
+      shown.push(c);
+      if (shown.length === 200) break;
+    }
+  }
+  return shown;
 }

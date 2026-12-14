@@ -203,7 +203,8 @@ export function Apps() {
                     accent={a.action === 'vpn'}
                     value={a.action}
                     options={optionsFor(a.action).map((option) => cached ? { ...option, disabled: true } : option)}
-                    onChange={(v) => { if (!cached) void setAction(a, v); }}
+                    allowReselect={!savedRules.has(a.process.toLowerCase())}
+                    onChange={(v) => cached ? undefined : setAction(a, v)}
                   />
                   {tab === 'saved' && (
                     <>

@@ -74,3 +74,19 @@ test('Connections search finds the destination IP even when a hostname is also p
   input.props.onChange({ target: { value: '192.0.2.1' } });
   assert.ok(f.render()((el) => el.type === 'tr' && el.props.initial));
 });
+
+test('connection search scans past nonmatches and stops at the 200th result', () => {
+  const { outputText } = ts.transpileModule(source + '\nexport { visibleConnections };', {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  });
+  const api = {};
+  new Function('require', 'exports', outputText)(() => ({}), api);
+  let reads = 0;
+  const rows = Array.from({ length: 10000 }, (_, id) => ({
+    id, metadata: { get host() { reads++; return id < 350 ? 'other' : 'MATCH'; } },
+  }));
+  assert.deepEqual(api.visibleConnections(rows, ''), rows.slice(0, 200));
+  assert.equal(reads, 0);
+  assert.deepEqual(api.visibleConnections(rows, 'match'), rows.slice(350, 550));
+  assert.equal(reads, 550);
+});
