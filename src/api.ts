@@ -3,7 +3,7 @@
 export type Mode = 'blocked' | 'except-ru' | 'global' | 'direct';
 export type AppAction = 'vpn' | 'rules' | 'direct' | 'block' | 'wifi' | 'ethernet';
 export type NetworkRoute = 'vpn' | 'wifi' | 'ethernet';
-export type AppVpnExit = { mode: 'country'; country: string } | { mode: 'node'; name: string; profileId: string };
+export type AppVpnExit = { mode: 'stable'; tolerance: number } | { mode: 'country'; country: string } | { mode: 'node'; name: string; profileId: string };
 export interface RouteDecision {
   action: AppAction;
   reason?: string;
@@ -60,6 +60,7 @@ export interface Settings {
   launchAtLogin: boolean;
   autoConnect: boolean;
   smartReserve: boolean;
+  autoTolerance: number;
   startHidden: boolean;
   updateSubsHours: number;
   updateViaProxy: boolean;
@@ -183,6 +184,7 @@ export interface State {
   killSwitchPort?: number | null;
   version?: string;
   platform?: string;
+  firstLaunch?: boolean;
   update?: UpdateState | null;
   /** Списки блокировок (гео-базы): когда обновлены, идёт ли обновление, последняя ошибка. */
   geo?: { updatedAt: number | null; updating: boolean; error: string | null; diagnostic?: GeoDiagnostic; bundled?: boolean; version?: string | null; reason?: string | null; waitingReconnect?: boolean; unavailable?: boolean; basicActive?: boolean };

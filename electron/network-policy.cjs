@@ -14,6 +14,9 @@ function evaluateRule(rule, context, previous, now = Date.now()) {
   }
   if (rule.vpnExit && rule.action === 'vpn') {
     const nodes = context.vpnNodes || new Set();
+    if (rule.vpnExit.mode === 'stable') {
+      return nodes.size ? { action: 'vpn' } : { action: 'block', reason: 'В подписке нет серверов' };
+    }
     if (rule.vpnExit.mode === 'node') {
       if (rule.vpnExit.profileId !== context.profileId || !nodes.has(rule.vpnExit.name)) {
         return { action: 'block', reason: 'Выбранный сервер недоступен в текущей подписке' };

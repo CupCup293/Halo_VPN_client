@@ -8,7 +8,7 @@ const { Core } = require('./core.cjs');
 const { createApplicationCatalog } = require('./app-catalog.cjs');
 const { createConflictRefresh, createProxyGuard } = require('./desktop-network-watch.cjs');
 const { startConnection, waitForLocalListeners, shutdownConnection } = require('./connection-start.cjs');
-const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
+const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, STABLE, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { createProxyReader } = require('./proxy-snapshot.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
@@ -25,6 +25,7 @@ const { ServiceClient } = require('./service.cjs');
 const bundledCoreVersion = require('./core-release.cjs');
 const { createServiceActions } = require('./service-actions.cjs');
 const { circlePng } = require('./icon.cjs');
+const { createAppUpdates, takeUpdateReconnect } = require('./app-updates.cjs');
 const { Updater, repoFromPackage, matchesInstaller } = require('./updater.cjs');
 const { prepareUpdateRecovery, recoveryInfo, pruneRecovery } = require('./update-recovery.cjs');
 const validate = require('./validate.cjs');
@@ -56,6 +57,7 @@ let store;
 let core;
 let service;
 let updater;
+let appUpdates;
 let lifecycle = Promise.resolve();
 let autoConnectGeneration = 0;
 let configQueue = Promise.resolve();
@@ -163,6 +165,7 @@ function publicState() {
     killSwitchPort: process.platform === 'win32' ? KILL_SWITCH_PORT : null,
     version: app.getVersion(),
     platform: process.platform,
+    firstLaunch: Boolean(store.firstLaunch),
     update: updater?.state || null,
     geo: {
       updatedAt: installedGeo?.updatedAt || null, version: installedGeo?.version || (bundledGeo() ? MANIFEST.version : null),
@@ -488,6 +491,16 @@ async function refreshChannelHealth() {
 function applyConfig() {
   const result = configQueue.then(async () => {
     const next = currentConfig();
+    // A main-server change can rebuild the entire config. Seed existing app
+    // groups with their own current node, never with the new primary.
+    if (connected && core.running && changingProxySelection) {
+      const stable = next['proxy-groups'].filter((group) => group.name.startsWith(STABLE));
+      await Promise.all(stable.map(async (group) => {
+        const previous = await core.api('GET', `/proxies/${group.name}`, undefined, AbortSignal.timeout(800)).catch(() => null);
+        const index = group.proxies.indexOf(previous?.now);
+        if (index > 0) group.proxies = [previous.now, ...group.proxies.filter((name) => name !== previous.now)];
+      }));
+    }
     core.writeConfig(toYaml(next));
     if (core.running) await core.reload();
     const proxySignature = JSON.stringify(next.proxies);
@@ -884,9 +897,14 @@ async function disconnectNow() {
   await shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); });
 }
 
+async function userDisconnect() {
+  await disconnect();
+  appUpdates.onDisconnect().catch((error) => notify(APP_NAME, error.message));
+}
+
 async function toggle() {
   try {
-    if (connected) await disconnect();
+    if (connected) await userDisconnect();
     else await connect();
   } catch (e) {
     notify(APP_NAME, e.message);
@@ -1411,6 +1429,13 @@ function setSettings(input) {
 async function setSettingsNow(input) {
   const partial = validate.settingsPatch(input, Object.keys(CATEGORIES));
   const before = store.data.settings;
+  if (Object.keys(partial).length === 1 && partial.autoUpdateApp !== undefined) {
+    store.data.settings = { ...before, ...partial };
+    try { store.save(); } catch (error) { store.data.settings = before; throw error; }
+    broadcast();
+    if (partial.autoUpdateApp && !before.autoUpdateApp) scheduledUpdateCheck();
+    return publicState();
+  }
   const next = { ...before, ...partial, categories: { ...before.categories, ...(partial.categories || {}) } };
   if (connected || partial.tun === false) validateExitRules(store.data, next);
   if (process.platform === 'win32' && next.mixedPort === KILL_SWITCH_PORT && store.data.appRules.some((rule) => rule.killSwitch)) {
@@ -1478,7 +1503,7 @@ async function setSettingsNow(input) {
     if (loginRestoreError) throw new Error(`${error.message}. Не удалось восстановить автозапуск: ${loginRestoreError.message}`, { cause: error });
     throw error;
   }
-  if (partial.autoUpdateApp === true && !before.autoUpdateApp) updater.check().catch(() => {});
+  if (partial.autoUpdateApp === true && !before.autoUpdateApp) scheduledUpdateCheck();
   if (partial.autoUpdateLists === true && !before.autoUpdateLists) scheduledGeoUpdate();
   broadcast();
   return publicState();
@@ -1703,7 +1728,7 @@ function registerIpc() {
   handle('state:get', () => publicState());
   handle('vpn:toggle', toggle);
   handle('vpn:connect', connect);
-  handle('vpn:disconnect', disconnect);
+  handle('vpn:disconnect', userDisconnect);
   handle('settings:set', setSettings);
   handle('profile:add', (url, name) => addProfile(url, name));
   handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : refreshProfile(id)));
@@ -1925,7 +1950,9 @@ function registerIpc() {
       return;
     }
     if (rule.killSwitch) throw new Error('Сначала выключите системный Kill Switch для этого приложения');
-    if (mode === 'country' && typeof value === 'string' && /^[A-Z]{2}$/.test(value)) {
+    if (mode === 'stable') {
+      rule.vpnExit = { mode, tolerance: validate.pingTolerance(value ?? 200) };
+    } else if (mode === 'country' && typeof value === 'string' && /^[A-Z]{2}$/.test(value)) {
       rule.vpnExit = { mode, country: value };
     } else if (mode === 'node' && store.activeProfile?.proxies.some((proxy) => proxy.name === value)) {
       rule.vpnExit = { mode, name: value, profileId: store.activeProfile.id };
@@ -2175,6 +2202,24 @@ function createUpdater() {
     offline: bundledGeo(),
     officialAssets: true,
   });
+  appUpdates = createAppUpdates({
+    updater,
+    enabled: () => store.data.settings.autoUpdateApp && !quitting && !process.env.HALO_SNAP,
+    session: () => connected ? connectedAt : null,
+    confirm: async (version, automatic) => {
+      const options = {
+        type: 'question', title: APP_NAME,
+        message: `Перезапустить Halo VPN для обновления до версии ${version}?`,
+        detail: 'Соединение прервётся на время установки. После перезапуска Halo попробует подключиться снова.',
+        buttons: ['Перезапустить и обновить', automatic ? 'При отключении' : 'Отмена'],
+        defaultId: 1, cancelId: 1, noLink: true,
+      };
+      const answer = win?.isVisible() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+      return answer.response === 0;
+    },
+    prepare: () => stageRecovery(updater.state.current),
+    commit: installUpdateNow,
+  });
   // 2.0.9 is the supported fallback on the first 2.1 release, before users
   // have ever run the new updater. Downloading it is always opt-in.
   if (updater.canInstall && app.getVersion() === '2.1.0') updater.set({ recoveryFallback: '2.0.9' });
@@ -2188,13 +2233,13 @@ function createUpdater() {
     const statusChanged = lastStatus !== state.status;
     lastStatus = state.status;
     preparing = !!state.preparingRecovery;
-    if (statusChanged && state.status === 'available' && store.data.updateNotified !== state.latest) {
+    if (statusChanged && state.status === 'available' && !(appUpdates.checking && state.canInstall) && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
       try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
       try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
       catch { /* the release is still shown in Settings */ }
     }
-    if (statusChanged && state.status === 'ready') {
+    if (statusChanged && state.status === 'ready' && !appUpdates.checking) {
       try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
       catch { /* a notification error must not turn a verified installer into a download error */ }
     }
@@ -2223,7 +2268,9 @@ async function openUpdateRecovery() {
 
 function scheduledUpdateCheck() {
   if (!store.data.settings.autoUpdateApp || process.env.HALO_SNAP || recoveryRun) return;
-  updater.check().catch(() => { /* ошибка видна в настройках */ });
+  appUpdates.check().catch((error) => {
+    if (updater.state.status === 'ready' && !quitting) notify(APP_NAME, error.message);
+  });
 }
 
 function openUpdatePage() {
@@ -2233,11 +2280,8 @@ function openUpdatePage() {
 }
 
 /** Restore the system proxy before passing control to the requested installer. */
-let installRun = null;
 function installUpdate() {
-  if (installRun) return installRun;
-  installRun = installUpdateNow().finally(() => { installRun = null; });
-  return installRun;
+  return appUpdates.install();
 }
 
 // Preparing a fallback or installing an update touches the same local kit.
@@ -2270,7 +2314,7 @@ function stageRecovery(version) {
 
 async function prepareFirstRecovery() {
   const version = updater.state.recoveryFallback;
-  if (!updater.canInstall || !version || quitting || installRun || updater.downloading || updater.checking) {
+  if (!updater.canInstall || !version || quitting || appUpdates.installing || updater.downloading || updater.checking) {
     throw new Error('Комплект восстановления сейчас недоступен.');
   }
   const kit = await stageRecovery(version);
@@ -2278,22 +2322,34 @@ async function prepareFirstRecovery() {
   return true;
 }
 
-async function installUpdateNow() {
-  if (updater.state.status !== 'ready') throw new Error('Сначала скачайте обновление');
-  if (!updater.canInstall || quitting) throw new Error('Установка обновления сейчас недоступна');
-  await stageRecovery(updater.state.current);
-  if (quitting) throw new Error('Halo уже закрывается');
-  const wasConnected = connected;
+async function installUpdateNow(allowed) {
+  let wasConnected = false;
   let disconnected = false;
-  quitting = true;
-  const stopping = disconnect();
-  const generation = autoConnectGeneration;
+  let generation;
   try {
-    await stopping;
-    disconnected = true;
+    const started = await serial(async () => {
+      if (quitting) throw new Error('Halo уже закрывается');
+      if (!allowed()) return false;
+      wasConnected = connected;
+      quitting = true;
+      generation = ++autoConnectGeneration;
+      await disconnectNow();
+      disconnected = true;
+      if (wasConnected) {
+        store.data.updateReconnect = { version: updater.state.latest, at: Date.now() };
+        store.save();
+      }
+      return true;
+    });
+    if (!started) return 'retry';
     await updater.launchInstaller();
   } catch (error) {
+    if (generation === undefined) throw error;
     quitting = false;
+    if (store.data.updateReconnect) {
+      delete store.data.updateReconnect;
+      try { store.save(); } catch { /* the marker cannot match the old version */ }
+    }
     if (wasConnected && disconnected && generation === autoConnectGeneration) {
       try { await connect(); }
       catch (reconnectError) {
@@ -2342,6 +2398,7 @@ app.whenReady().then(async () => {
     proxyRecoveryError = error.message;
   }
   store = new Store(userData);
+  const resumeAfterUpdate = takeUpdateReconnect(store, app.getVersion());
   if (store.recovered) {
     setTimeout(() => notify(APP_NAME, `Файл настроек был повреждён и сброшен. Копия сохранена: ${store.recovered}`), 3000);
   }
@@ -2382,7 +2439,7 @@ app.whenReady().then(async () => {
   catch (error) { notify(APP_NAME, error.message); }
   refreshService()
     .catch(() => {})
-    .then(() => process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
+    .then(() => resumeAfterUpdate || process.argv.includes('--halo-reconnect') ? connect().catch((error) => notify(APP_NAME, error.message)) : autoConnect());
   autoUpdateProfiles().then(checkSubscriptionAlerts);
   setInterval(() => autoUpdateProfiles().then(checkSubscriptionAlerts), 3600e3);
   refreshConflicts().catch(() => {});

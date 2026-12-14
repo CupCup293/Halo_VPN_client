@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { halo, type State, type Traffic, type UpdateState, type ProxyDelaySample } from './api';
 
 const SCREENS = ['home', 'servers', 'rules', 'apps', 'profiles', 'connections', 'settings'] as const;
-export type Screen = (typeof SCREENS)[number];
+export type Screen = (typeof SCREENS)[number] | 'welcome';
 
 interface Toast {
   id: number;

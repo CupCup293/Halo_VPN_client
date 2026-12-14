@@ -60,6 +60,13 @@ function userSites(list, { allowBlock = false } = {}) {
 const BOOLEAN_SETTINGS = ['tun', 'systemProxy', 'allowLan', 'adblock', 'autoUpdateLists', 'launchAtLogin', 'autoConnect', 'smartReserve', 'startHidden', 'updateViaProxy', 'autoUpdateApp'];
 const ENUMS = { mode: ['blocked', 'except-ru', 'global', 'direct'], dnsMode: ['fake-ip', 'redir-host'], otherApps: ['rules', 'direct'] };
 
+function pingTolerance(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 500 || value % 10 !== 0) {
+    throw new Error('Допуск пинга должен быть от 0 до 500 мс с шагом 10 мс');
+  }
+  return value;
+}
+
 /**
  * Изменение настроек из интерфейса: только известные ключи с допустимыми значениями.
  * Неверное значение (порт, адрес DoH) сохранилось бы и ломало конфиг ядра при каждом запуске.
@@ -74,6 +81,8 @@ function settingsPatch(partial, categoryIds) {
     } else if (Object.hasOwn(ENUMS, key)) {
       if (!ENUMS[key].includes(value)) throw new Error(`Некорректное значение «${key}»`);
       out[key] = value;
+    } else if (key === 'autoTolerance') {
+      out[key] = pingTolerance(value);
     } else if (key === 'mixedPort') {
       if (!Number.isInteger(value) || value < 1024 || value > 65535) throw new Error('Порт должен быть от 1024 до 65535');
       out[key] = value;
@@ -96,4 +105,4 @@ function settingsPatch(partial, categoryIds) {
   return out;
 }
 
-module.exports = { subscriptionUrl, externalUrl, siteDomain, userSites, settingsPatch };
+module.exports = { pingTolerance, subscriptionUrl, externalUrl, siteDomain, userSites, settingsPatch };

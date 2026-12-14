@@ -209,3 +209,20 @@ test('public release fallback still verifies installer content before reporting 
   assert.equal((await u.download()).status, 'ready');
   assert.deepEqual(await fs.readFile(path.join(dir, 'Halo-Setup-2.0.1.exe')), bytes);
 });
+
+test('scheduled metadata checks reuse an unchanged verified download and discover a newer release', async () => {
+  let payload = releases;
+  let checks = 0;
+  const u = updaterFor({ fetch: async () => { checks++; return Response.json(payload); } });
+  await u.check();
+  u.set({ status: 'ready' });
+  await u.check();
+  assert.equal(checks, 1);
+  await u.check({ refreshReady: true });
+  assert.equal(checks, 2);
+  assert.equal(u.state.status, 'ready');
+  payload = JSON.parse(JSON.stringify(releases).replaceAll('2.0.1', '2.0.2'));
+  await u.check({ refreshReady: true });
+  assert.equal(u.state.status, 'available');
+  assert.equal(u.state.latest, '2.0.2');
+});

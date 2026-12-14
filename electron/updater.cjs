@@ -211,14 +211,15 @@ class Updater extends EventEmitter {
     this.emit('state', this.state);
   }
 
-  check() {
+  check({ refreshReady = false } = {}) {
     if (this.checking) return this.checking;
-    if (this.downloading || this.state.status === 'ready') return Promise.resolve(this.state);
+    if (this.downloading || (!refreshReady && this.state.status === 'ready')) return Promise.resolve(this.state);
     this.checking = this.doCheck().finally(() => { this.checking = null; });
     return this.checking;
   }
 
   async doCheck() {
+    const ready = this.state.status === 'ready' ? { state: this.state, release: this.release } : null;
     this.release = null;
     this.set({ status: 'checking', error: undefined, diagnostic: undefined, latest: undefined,
       notes: undefined, page: undefined, publishedAt: undefined, canInstall: false, progress: undefined });
@@ -266,6 +267,14 @@ class Updater extends EventEmitter {
       if (!info) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул сведения о стабильном релизе.');
       const comparison = compareVersions(info.version, this.state.current);
       if (comparison === null) throw new UpdateIssue('INVALID_VERSION', 'Не удалось определить установленную версию.');
+      // A scheduled recheck may supersede a deferred update. Reuse an unchanged
+      // installer only for the same release and edition. Launch still verifies SHA-256.
+      if (ready && comparison > 0 && ready.state.latest === info.version && info.installer?.url &&
+          ready.release?.installer?.url === info.installer.url && info.checksumUrl === ready.release.checksumUrl) {
+        this.release = info;
+        this.set({ ...ready.state, checkedAt: Date.now() });
+        return this.state;
+      }
       this.release = comparison > 0 ? info : null;
       this.set(comparison > 0
         ? { status: 'available', latest: info.version, notes: info.notes, page: info.page, publishedAt: info.publishedAt, checkedAt: Date.now(),
@@ -273,6 +282,11 @@ class Updater extends EventEmitter {
         : { status: 'latest', latest: info.version, checkedAt: Date.now() });
       return this.state;
     } catch (error) {
+      if (ready) {
+        this.release = ready.release;
+        this.set(ready.state);
+        throw error;
+      }
       const details = reportIssue(signal.aborted ? signal.reason : error, 'check');
       this.set({ status: 'error', error: `Не удалось проверить обновления: ${details.message}`, diagnostic: details.diagnostic, checkedAt: Date.now() });
       throw new Error(this.state.error);

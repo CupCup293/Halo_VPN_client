@@ -4,6 +4,11 @@ const { createHash } = require('node:crypto');
 
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
+const STABLE = 'HALO-APP-STABLE-';
+const stableTolerance = (rule) => {
+  const ms = rule.vpnExit?.tolerance;
+  return Number.isInteger(ms) && ms >= 0 && ms <= 500 && ms % 10 === 0 ? ms : 200;
+};
 const MAIN_RESERVE = 'HALO-MAIN-RESERVE';
 const KILL_SWITCH_PORT = 17893;
 const UPLINKS = { wifi: 'HALO-DIRECT-WIFI', ethernet: 'HALO-DIRECT-ETHERNET' };
@@ -55,10 +60,11 @@ const DEFAULT_SETTINGS = {
   launchAtLogin: false,
   autoConnect: false, // подключаться сразу после запуска
   smartReserve: true,
+  autoTolerance: 30,
   startHidden: false, // запускаться свёрнутым в трей
   updateSubsHours: 12,
   updateViaProxy: false,
-  autoUpdateApp: true, // проверять новые версии Halo на GitHub
+  autoUpdateApp: true, // проверять релизы и автоматически обновлять установленный клиент Windows
 };
 
 const ACTION = { vpn: VPN, direct: 'DIRECT', block: 'REJECT' };
@@ -93,10 +99,10 @@ function vpnMatchRules(matcher, processName) {
 const vpnDefaultRules = () => [`NETWORK,UDP,${VPN}`, 'NETWORK,UDP,REJECT', `MATCH,${VPN}`];
 
 function uniqueNames(proxies) {
-  const used = new Set([VPN, AUTO, MAIN_RESERVE, ...Object.values(UPLINKS), 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
+  const used = new Set([VPN, AUTO, MAIN_RESERVE, STABLE, ...Object.values(UPLINKS), 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
   return proxies.map((p) => {
     const label = String(p.name || `${p.server}:${p.port}`).trim();
-    const base = /^(HALO-VERIFIED-|HALO-ADAPTER-|HALO-EXIT-PROBE-)/i.test(label) ? `Подписка ${label}` : label;
+    const base = /^(HALO-APP-STABLE-|HALO-VERIFIED-|HALO-ADAPTER-|HALO-EXIT-PROBE-)/i.test(label) ? `Подписка ${label}` : label;
     let name = base;
     for (let suffix = 2; used.has(name); suffix++) name = `${base} (${suffix})`;
     used.add(name);
@@ -129,6 +135,8 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
       rules.push(`PROCESS-NAME,${rule.process},REJECT`);
     } else if (Object.hasOwn(UPLINKS, rule.action)) {
       rules.push(`PROCESS-NAME,${rule.process},${adapterFor(rule, uplinks, adapters)?.interfaceName ? adapterOutbound(rule) : 'REJECT'}`);
+    } else if (rule.action === 'vpn' && rule.vpnExit?.mode === 'stable') {
+      rules.push(...appVpnRules(rule.process, STABLE + stableTolerance(rule)));
     } else if (rule.action === 'vpn' && (rule.vpnNode || rule.fallback || rule.country)) {
       rules.push(...appVpnRules(rule.process, rule.vpnNode ? verifiedGroup(rule.vpnNode) : VPN));
     }
@@ -140,6 +148,7 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
 
   // 2. Правила приложений.
   for (const r of appRules) {
+    if (r.action === 'vpn' && r.vpnExit?.mode === 'stable') continue;
     if (r.action === 'vpn') rules.push(...appVpnRules(r.process));
     else if (r.action && r.action !== 'rules' && r.action !== 'block' && ACTION[r.action]) rules.push(`PROCESS-NAME,${r.process},${ACTION[r.action]}`);
   }
@@ -275,7 +284,7 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
       ...verifiedNodes.map((node) => ({ name: verifiedGroup(node), type: 'select', proxies: [node] })),
       // Автовыбор — без российских узлов (вручную их можно выбрать в группе VPN).
       { name: AUTO, type: 'url-test', proxies: autoPool.length ? autoPool : ['REJECT'], url: TEST_URL, interval: s.smartReserve ? 15 : 30,
-        tolerance: 30, lazy: reserve, ...(s.smartReserve ? { timeout: 3500, 'max-failed-times': 2 } : {}) },
+        tolerance: s.autoTolerance, lazy: reserve, ...(s.smartReserve ? { timeout: 3500, 'max-failed-times': 2 } : {}) },
     ],
     rules: buildRules({
       settings: s,
@@ -284,6 +293,14 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
       userSites, uplinks, adapters,
     }),
   };
+  // This pool never includes the main selector, its reserve or its preferred subscription order.
+  const tolerances = new Set(routingRules.filter((rule) => rule.action === 'vpn' && rule.vpnExit?.mode === 'stable').map(stableTolerance));
+  for (const tolerance of tolerances) {
+    cfg['proxy-groups'].push({
+      name: STABLE + tolerance, type: 'url-test', proxies: eligible.length ? eligible : ['REJECT'],
+      url: TEST_URL, interval: 30, tolerance, timeout: 5000, 'max-failed-times': 2, lazy: false,
+    });
+  }
   if (reserve) cfg['proxy-groups'].push({
     name: MAIN_RESERVE, type: 'fallback', proxies: [selectedNode, ...autoPool.filter((name) => name !== selectedNode)],
     url: TEST_URL, interval: 15, timeout: 3500, 'max-failed-times': 2, lazy: false,
@@ -329,7 +346,15 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
 }
 
 function toYaml(cfg) {
-  return yaml.dump(cfg, { lineWidth: -1, noRefs: true, quotingType: '"' });
+  // mihomo 1.19.34 URLTest.fast checks membership only in proxies[1:].
+  // Repeat the first reference at the end so tolerance also protects that node.
+  // Leave the subscription and the UI's unique proxy lists untouched.
+  const groups = cfg['proxy-groups']?.map((group) => {
+    if (group.type !== 'url-test' || !group.tolerance || group.proxies?.length < 2 ||
+        !(group.name === AUTO || group.name.startsWith(STABLE))) return group;
+    return { ...group, proxies: [...group.proxies, group.proxies[0]] };
+  });
+  return yaml.dump(groups ? { ...cfg, 'proxy-groups': groups } : cfg, { lineWidth: -1, noRefs: true, quotingType: '"' });
 }
 
-module.exports = { buildConfig, buildRules, toYaml, uniqueNames, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, isRuExit, adapterFor };
+module.exports = { buildConfig, buildRules, toYaml, uniqueNames, CATEGORIES, DEFAULT_SETTINGS, DEFAULT_CATEGORIES, VPN, AUTO, STABLE, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, isRuExit, adapterFor };

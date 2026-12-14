@@ -56,7 +56,7 @@ class Store {
     } catch (error) {
       // Only a missing file is a first launch. Permissions and transient I/O errors
       // must not let an empty profile overwrite existing settings on the next save.
-      if (error.code === 'ENOENT') return;
+      if (error.code === 'ENOENT') { this.firstLaunch = true; return; }
       throw new Error(`Не удалось прочитать настройки Halo (${error.code || error.message}). Файл не изменён.`, { cause: error });
     }
     try {

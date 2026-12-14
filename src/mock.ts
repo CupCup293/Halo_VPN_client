@@ -62,6 +62,7 @@ export function installMock() {
       launchAtLogin: true,
       autoConnect: true,
       smartReserve: true,
+      autoTolerance: 30,
       startHidden: true,
       updateSubsHours: 12,
       updateViaProxy: false,
@@ -165,10 +166,11 @@ export function installMock() {
         case 'apps:probe':
           throw new Error('Для проверки выхода запустите Halo VPN для Windows');
         case 'apps:exit:set': {
-          const [process, mode, value] = args as [string, 'main' | 'country' | 'node', string];
+          const [process, mode, value] = args as [string, 'main' | 'country' | 'node' | 'stable', string];
           const { activeProfileId } = state;
           set({ appRules: state.appRules.map((rule) => {
             if (rule.process !== process) return rule;
+            if (mode === 'stable') return { ...rule, action: 'vpn', vpnExit: { mode, tolerance: Number(value ?? 200) } };
             if (mode === 'country') return { ...rule, action: 'vpn', vpnExit: { mode, country: value } };
             if (mode === 'node' && activeProfileId) return { ...rule, action: 'vpn', vpnExit: { mode, name: value, profileId: activeProfileId } };
             return { ...rule, vpnExit: undefined };

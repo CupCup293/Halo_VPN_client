@@ -1,12 +1,15 @@
 // Настройки: сеть, DNS, приложение, обход блокировок.
 import { useEffect, useRef, useState } from 'react';
-import { Card, Collapse, Segmented, Toggle } from '../components/ui';
+import { Card, Collapse, Segmented, Toggle, PingSlider } from '../components/ui';
 import { useHalo } from '../store';
 import { halo, type UpdateState } from '../api';
 import { geoDiagnosticReport, updateDiagnosticReport } from '../geo-diagnostics';
 
 export function Settings() {
-  const { state, run, toast } = useHalo();
+  const { state, run, toast, go } = useHalo();
+  const [developer, setDeveloper] = useState(() => {
+    try { return localStorage.getItem('halo:developer') === '1'; } catch { return false; }
+  });
   const [port, setPort] = useState<string | null>(null);
   const [doh, setDoh] = useState<string | null>(null);
   if (!state) return null;
@@ -50,6 +53,10 @@ export function Settings() {
             <Row title="Умный резерв" hint="Если выбранный сервер недоступен, новые соединения пойдут через рабочий VPN-узел">
               <Toggle on={s.smartReserve} onChange={(smartReserve) => set({ smartReserve })} />
             </Row>
+            <div className="setting">
+              <PingSlider label="Автопинг · допуск для «Авто»" value={s.autoTolerance ?? 30}
+                onSave={(autoTolerance) => set({ autoTolerance })} />
+            </div>
             <Row title="Системный прокси" hint="Для браузеров и приложений">
               <Toggle on={s.systemProxy} onChange={(systemProxy) => set({ systemProxy })} />
             </Row>
@@ -133,9 +140,19 @@ export function Settings() {
           <h3 className="group-title">Приложение</h3>
           <Card className="settings-list" delay={0.1}>
             <UpdateRow />
-            <Row title="Проверять обновления" hint="Раз в 6 часов на GitHub; при подключении — через VPN">
+            <Row title={windows ? 'Автообновление' : 'Проверять обновления'} hint={windows
+              ? 'Каждые 6 часов Halo проверяет и скачивает обновления. При активном VPN запросит перезапуск, при отключённом установит автоматически.'
+              : 'Каждые 6 часов. В Linux установите новую версию со страницы релиза.'}>
               <Toggle on={s.autoUpdateApp ?? true} onChange={(autoUpdateApp) => set({ autoUpdateApp })} />
             </Row>
+            <Row title="Режим разработчика" hint="Предпросмотр экрана первого запуска">
+              <Toggle on={developer} onChange={(on) => {
+                setDeveloper(on);
+                try { localStorage.setItem('halo:developer', on ? '1' : '0'); }
+                catch { toast('Режим изменён только до перезапуска Halo'); }
+              }} />
+            </Row>
+            {developer && <button className="btn sm preview-welcome" onClick={() => go('welcome')}>Показать приветственный экран</button>}
             <Row title="Ядро" hint="Поставляется и обновляется вместе с Halo VPN">
               <span className="field">{state.coreVersion}</span>
             </Row>

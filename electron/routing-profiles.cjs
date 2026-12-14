@@ -1,5 +1,6 @@
 const { statSync } = require('node:fs');
 const path = require('node:path');
+const { pingTolerance } = require('./validate.cjs');
 const { ROUTES } = require('./network-policy.cjs');
 
 const APP = /^[^,()\\/\r\n]+\.exe$/i;
@@ -43,7 +44,7 @@ function routeFingerprint(rule) {
     rule.action, rule.adapterId, rule.fallback, rule.returnMode || 'automatic',
     rule.country, rule.trustedWifi?.id, Boolean(rule.policyBlocked),
     Boolean(rule.killSwitch), rule.killSwitch ? rule.path?.toLowerCase() : undefined,
-    rule.action === 'vpn' && exit ? [exit.mode, exit.country, exit.name, exit.profileId] : null,
+    rule.action === 'vpn' && exit ? [exit.mode, exit.country, exit.name, exit.profileId, exit.tolerance] : null,
   ]);
 }
 
@@ -84,7 +85,9 @@ function readSnapshot(raw) {
     const exePath = typeof item.path === 'string' && /^[a-z]:\\[^"\r\n]+\.exe$/i.test(item.path)
       && path.win32.basename(item.path).toLowerCase() === item.process.toLowerCase() ? item.path : undefined;
     let vpnExit;
-    if (item.vpnExit?.mode === 'country' && /^[A-Z]{2}$/.test(item.vpnExit.country)) {
+    if (item.vpnExit?.mode === 'stable') {
+      vpnExit = { mode: 'stable', tolerance: pingTolerance(item.vpnExit.tolerance ?? 200) };
+    } else if (item.vpnExit?.mode === 'country' && /^[A-Z]{2}$/.test(item.vpnExit.country)) {
       vpnExit = { mode: 'country', country: item.vpnExit.country };
     } else if (item.vpnExit?.mode === 'node' && typeof item.vpnExit.name === 'string' && item.vpnExit.name.length <= 500
       && typeof item.vpnExit.profileId === 'string' && item.vpnExit.profileId.length <= 100) {

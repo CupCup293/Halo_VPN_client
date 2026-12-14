@@ -228,3 +228,41 @@ export function Toasts({ items, onClose }: { items: { id: number; message: strin
     </div>
   );
 }
+
+export function PingSlider({ label, value, disabled, onSave }: {
+  label: string;
+  value: number;
+  disabled?: boolean;
+  onSave: (ms: number) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const pending = useRef(false);
+  const ms = draft ?? value;
+  async function commit(input: HTMLInputElement) {
+    const next = input.valueAsNumber;
+    if (pending.current) return;
+    if (next === value) { setDraft(null); return; }
+    pending.current = true;
+    setSaving(true);
+    try { await onSave(next); }
+    finally {
+      pending.current = false;
+      setSaving(false);
+      setDraft(null);
+    }
+  }
+  return (
+    <label className="ping-slider">
+      <span className="row-between"><b>{label}</b><span className="mono accent">{ms} мс</span></span>
+      <input type="range" min="0" max="500" step="10" value={ms} disabled={disabled || saving}
+        aria-label={label} aria-valuetext={ms + ' мс'}
+        onChange={(e) => setDraft(e.currentTarget.valueAsNumber)}
+        onPointerUp={(e) => void commit(e.currentTarget)}
+        onKeyUp={(e) => void commit(e.currentTarget)}
+        onPointerCancel={() => setDraft(null)}
+        onBlur={(e) => void commit(e.currentTarget)} />
+      <span className="muted">Смена работающего сервера, если другой быстрее более чем на {ms} мс.</span>
+    </label>
+  );
+}

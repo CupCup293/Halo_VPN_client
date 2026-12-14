@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { halo, type AppRule, type RouteObservation, type State, type WifiNetwork } from '../api';
 import { useHalo } from '../store';
-import { Segmented, Toggle } from './ui';
+import { Segmented, Toggle, PingSlider } from './ui';
 
 function routeLabel(route: RouteObservation) {
   if (route.kind === 'adapter') return route.adapter || 'Сетевой адаптер';
@@ -27,7 +27,7 @@ const regions = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF
 function ExitPicker({ rule, state }: { rule: AppRule; state: State }) {
   const { run } = useHalo();
   const savedMode = rule.vpnExit?.mode || 'main';
-  const [mode, setMode] = useState<'main' | 'country' | 'node'>(savedMode);
+  const [mode, setMode] = useState<'main' | 'country' | 'node' | 'stable'>(savedMode);
   const [busy, setBusy] = useState(false);
   useEffect(() => { setMode(savedMode); }, [savedMode, rule.process]);
   const selected = rule.vpnExit;
@@ -35,7 +35,7 @@ function ExitPicker({ rule, state }: { rule: AppRule; state: State }) {
   const profile = state.profiles.find((item) => item.id === state.activeProfileId);
   const node = selected?.mode === 'node' && selected.profileId === profile?.id ? selected.name : '';
   const actual = state.mainExit || state.selectedNode;
-  const save = async (next: typeof mode, value?: string) => {
+  const save = async (next: typeof mode, value?: string | number) => {
     setBusy(true);
     try {
       const ok = await run<boolean>('apps:exit:set', rule.process, next, value);
@@ -48,6 +48,7 @@ function ExitPicker({ rule, state }: { rule: AppRule; state: State }) {
     ? actual ? `Основной узел Halo — ${actual}` : 'Автоматический выбор основного узла Halo'
     : rule.killSwitch ? 'Для отдельного выхода выключите системный Kill Switch этого приложения.'
     : !state.settings.tun ? 'Для отдельного выхода включите TUN в настройках Halo.'
+    : mode === 'stable' ? decision?.reason || 'Автовыбор независимо от основного сервера.'
     : !state.connected ? 'Выход будет применён после подключения Halo.'
     : selected?.mode !== mode ? 'Выберите значение, чтобы применить маршрут.'
     : decision?.ip && decision.country ? `${regionLabels.of(decision.country)} · ${decision.ip} · ${decision.vpnNode}`
@@ -61,12 +62,18 @@ function ExitPicker({ rule, state }: { rule: AppRule; state: State }) {
       <select className="field rule-exit-select" aria-label="Выход VPN" value={mode} disabled={busy} onChange={(event) => {
         const next = event.target.value as typeof mode;
         setMode(next);
-        if (next === 'main') void save('main');
+        if (next === 'main' || next === 'stable') void save(next);
       }}>
         <option value="main">Основное подключение</option>
         <option value="country" disabled={Boolean(rule.killSwitch)}>Страна</option>
         <option value="node" disabled={Boolean(rule.killSwitch)}>Конкретный сервер</option>
+        <option value="stable" disabled={Boolean(rule.killSwitch)}>Стабильный сервер</option>
       </select>
+      {mode === 'stable' && (
+        <PingSlider label="Допуск пинга приложения" disabled={busy}
+          value={selected?.mode === 'stable' ? selected.tolerance ?? 200 : 200}
+          onSave={(ms) => save('stable', ms)} />
+      )}
       {mode === 'country' && (
         <select className="field rule-exit-select" aria-label="Страна выхода" value={selected?.mode === 'country' ? selected.country : ''} disabled={busy} onChange={(event) => void save('country', event.target.value)}>
           <option value="" disabled>Выберите страну</option>
