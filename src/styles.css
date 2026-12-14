@@ -110,8 +110,6 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .toggle .knob { width: 18px; height: 18px; border-radius: 50%; background: #f2f2f5; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--chip); flex: none; }
 .segmented button { position: relative; padding: 6px 15px; border-radius: 999px; color: var(--muted); font-size: 13px; white-space: nowrap; }
-.segmented button[data-pending] { cursor: progress; }
-.segmented .applying { position: absolute; right: 4px; top: calc(50% - 2px); width: 4px; height: 4px; background: currentColor; border-radius: 50%; }
 @media (prefers-reduced-motion: no-preference) {
   .segmented button[data-pending] .thumb { transform-origin: left center; animation: segment-slide 145ms ease-out; }
   @keyframes segment-slide {

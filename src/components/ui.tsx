@@ -123,13 +123,12 @@ export function Segmented<T extends string>({
     <div aria-busy={pending !== null} className={`segmented ${size}`} title={options.find((option) => option.disabled)?.title}>
       {options.map((o) => (
         <button key={o.value} className={o.value === selected ? 'active' : ''} disabled={o.disabled} aria-pressed={o.value === selected}
-          data-pending={pending === o.value || undefined} title={pending === o.value ? 'Применяется…' : o.title}
+          data-pending={pending === o.value || undefined} title={o.title}
           style={o.disabled ? { opacity: 0.45 } : undefined} onClick={(event) => void select(o.value, event.currentTarget)}>
           {o.value === selected && (
             <span className={`thumb ${o.value === accentValue ? 'accent' : ''}`} />
           )}
           <span className="label">{o.label}</span>
-          {pending === o.value && <span className="applying" role="status" aria-label="Применяется…" />}
         </button>
       ))}
     </div>
