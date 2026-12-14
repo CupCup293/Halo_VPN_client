@@ -1,11 +1,13 @@
 // Общее состояние приложения: состояние главного процесса, трафик, уведомления.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { halo, type State, type Traffic, type UpdateState, type ProxyDelaySample } from './api';
+import { halo, type State, type NoticeKind, type Traffic, type UpdateState, type ProxyDelaySample } from './api';
 
 const SCREENS = ['home', 'servers', 'rules', 'apps', 'profiles', 'connections', 'settings'] as const;
 export type Screen = (typeof SCREENS)[number] | 'welcome';
 
-interface Toast {
+export interface Toast {
+  kind: NoticeKind;
+  title?: string;
   id: number;
   message: string;
   action?: { label: string; run: () => void };
@@ -13,10 +15,11 @@ interface Toast {
 
 interface Ctx {
   state: State | null;
+  selectedProfileId: string | null;
   screen: Screen;
   go: (s: Screen) => void;
   toasts: Toast[];
-  toast: (message: string, action?: Toast['action']) => void;
+  toast: (message: string, action?: Toast['action'], kind?: NoticeKind, title?: string) => void;
   closeToast: (id: number) => void;
   run: <T>(channel: string, ...args: unknown[]) => Promise<T | undefined>;
   delays: Record<string, number>;
@@ -63,6 +66,10 @@ function applyDelaySamples(previous: DelayCache, scope: string, samples: Iterabl
 export function HaloProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State | null>(null);
   const [screen, setScreen] = useState<Screen>(() => SCREENS.find((candidate) => location.hash === `#${candidate}`) ?? 'home');
+  const [pendingProfile, setPendingProfile] = useState<string | null>(null);
+  const selection = useRef(0);
+  const selectedProfileId = pendingProfile && state?.profiles.some((p) => p.id === pendingProfile)
+    ? pendingProfile : state?.activeProfileId ?? null;
   const [toasts, setToasts] = useState<Toast[]>([]);
   const scope = scopeFor(state?.activeProfileId, state?.connectedAt, state?.proxyRevision);
   const scopeRef = useRef<string | null>(null);
@@ -84,10 +91,11 @@ export function HaloProvider({ children }: { children: ReactNode }) {
 
   const closeToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const toast = useCallback(
-    (message: string, action?: Toast['action']) => {
+    (message: string, action?: Toast['action'], kind: NoticeKind = 'info', title?: string) => {
       const id = ++toastId.current;
-      setToasts((t) => [...t.slice(-2), { id, message, action }]);
-      setTimeout(() => closeToast(id), action ? 12000 : 5000);
+      setToasts((t) => [...t.filter((item) => item.message !== message || item.kind !== kind).slice(-2),
+        { id, message, action, kind, title }]);
+      setTimeout(() => closeToast(id), action ? 12000 : kind === 'error' ? 8500 : 5000);
     },
     [closeToast],
   );
@@ -98,8 +106,8 @@ export function HaloProvider({ children }: { children: ReactNode }) {
       run: () =>
         halo
           .call('service:install')
-          .then(() => toast('Служба Halo установлена — TUN работает без прав администратора'))
-          .catch((e: Error) => toast(e.message)),
+          .then(() => toast('Служба Halo установлена — TUN работает без прав администратора', undefined, 'success'))
+          .catch((e: Error) => toast(e.message, undefined, 'error')),
     }),
     [toast],
   );
@@ -108,8 +116,8 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     () => ({
       label: 'Обновить службу',
       run: () => halo.call('service:install')
-        .then(() => toast('Служба Halo обновлена. Можно подключить TUN'))
-        .catch((e: Error) => toast(e.message)),
+        .then(() => toast('Служба Halo обновлена. Можно подключить TUN', undefined, 'success'))
+        .catch((e: Error) => toast(e.message, undefined, 'error')),
     }),
     [toast],
   );
@@ -119,12 +127,19 @@ export function HaloProvider({ children }: { children: ReactNode }) {
 
   const run = useCallback(
     async <T,>(channel: string, ...args: unknown[]) => {
+      // Only the visual selection changes early. Routes, node lists and sampling
+      // scopes stay tied to the state confirmed by the main process.
+      const id = channel === 'profile:select' && typeof args[0] === 'string' ? args[0] : null;
+      const ticket = id ? ++selection.current : 0;
+      if (id) setPendingProfile(id);
       try {
         return await halo.call<T>(channel, ...args);
       } catch (e) {
         const err = e as Error & { code?: string };
-        toast(err.message, actionForError(err.code));
+        if (!ticket || ticket === selection.current) toast(err.message, actionForError(err.code), 'error');
         return undefined;
+      } finally {
+        if (ticket && ticket === selection.current) setPendingProfile(null);
       }
     },
     [toast, actionForError],
@@ -184,7 +199,8 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         if (!previous || (previous[2] ?? 0) <= at) queuedDelays.set(d.name, [d.name, d.delay, at]);
         if (pendingDelay === null) pendingDelay = setTimeout(flushDelay, 32);
       }),
-      halo.onError((e) => toast(e.message, actionForError(e.code))),
+      halo.onError((e) => toast(e.message, actionForError(e.code), 'error')),
+      halo.onNotice?.((n) => toast(n.message, undefined, n.kind, n.title)) ?? (() => {}),
       // Прогресс загрузки обновления приходит отдельно, без пересылки всего состояния.
       halo.onUpdate?.((update: UpdateState) => {
         if (disposed) return;
@@ -201,7 +217,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
         pendingUpdate = undefined;
       }
     }).catch((error: unknown) => {
-      if (!disposed && !receivedState) toast(error instanceof Error ? error.message : 'Не удалось загрузить состояние Halo');
+      if (!disposed && !receivedState) toast(error instanceof Error ? error.message : 'Не удалось загрузить состояние Halo', undefined, 'error');
     });
     return () => {
       disposed = true;
@@ -220,7 +236,7 @@ export function HaloProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(t);
   }, [state?.connected, state?.activeProfileId, state?.connectedAt, state?.proxyRevision, refreshProxies]);
 
-  const value: Ctx = { state, screen, go: setScreen, toasts, toast, closeToast, run, delays, recordDelays, currentNode, refreshProxies };
+  const value: Ctx = { state, selectedProfileId, screen, go: setScreen, toasts, toast, closeToast, run, delays, recordDelays, currentNode, refreshProxies };
   return (
     <HaloCtx.Provider value={value}>
       <TrafficProvider scope={state?.connected ? state.connectedAt : null}>{children}</TrafficProvider>

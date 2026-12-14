@@ -249,7 +249,7 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 
 /* ---------- Подписки ---------- */
 .profile-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
-.profile { display: flex; flex-direction: column; gap: 9px; padding: 18px; border-radius: 16px; background: var(--card); border: 1px solid var(--line); cursor: pointer; transition: border-color 0.2s; }
+.profile { display: flex; flex-direction: column; gap: 9px; padding: 18px; border-radius: 16px; background: var(--card); border: 1px solid var(--line); cursor: pointer; }
 .profile:hover { border-color: #3a3d47; }
 .profile.active { background: var(--accent-deep); border: 2px solid var(--accent); padding: 17px; cursor: default; }
 .profile-name { font-size: 18px; font-weight: 800; }
@@ -272,8 +272,20 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 
 /* ---------- Уведомления ---------- */
 .toasts { position: fixed; right: 18px; bottom: 48px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
-.toast { display: flex; align-items: center; gap: 11px; max-width: 460px; padding: 12px 14px; border-radius: 14px; background: #1a1b21; border: 1px solid #2e3039; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5); }
-.toast-icon { color: var(--orange); flex: none; }
+.toast {
+  --tone: #a4b7ff; --tint: #252f57;
+  display: flex; align-items: center; gap: 12px; width: min(442px, 85vw); padding: 15px 16px;
+  background: radial-gradient(ellipse at 0% 0%, var(--tint), transparent 78%), #191b23;
+  border: 1px solid #393d4b; border-radius: 17px; box-shadow: 0 16px 42px #05060c80;
+}
+.toast-error { --tone: #ff9aab; --tint: #442630; }
+.toast-success { --tone: #76e3bf; --tint: #173d35; }
+.toast-icon { flex: none; display: grid; place-items: center; background: var(--tint); color: var(--tone); width: 34px; height: 34px; border-radius: 50%; }
+.toast-copy { flex: 1; min-width: 0; display: grid; gap: 3px; font-size: 13px; line-height: 1.48; overflow-wrap: anywhere; }
+.toast-copy strong { color: var(--tone); }
+.toast-copy span { max-height: 15vh; overflow-y: auto; user-select: text; }
+.toast button { flex: none; }
+.toasts { max-height: calc(100vh - 92px); overflow-y: auto; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #2b2d36; border-radius: 5px; border: 2px solid var(--bg); }

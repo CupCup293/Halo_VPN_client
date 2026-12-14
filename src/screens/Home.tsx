@@ -47,7 +47,7 @@ function pickQuickNodes(nodes: Servers, delays: Record<string, number>): Servers
 }
 
 export function Home() {
-  const { state, run, currentNode, delays, go, toast, refreshProxies } = useHalo();
+  const { state, selectedProfileId, run, currentNode, delays, go, toast, refreshProxies } = useHalo();
   const [powerAction, setPowerAction] = useState<'connect' | 'disconnect' | null>(null);
   const powerInFlight = useRef(false);
   const [now, setNow] = useState(Date.now());
@@ -105,6 +105,7 @@ export function Home() {
   if (!state) return null;
   const s = state.settings;
   const profile = state.profiles.find((p) => p.id === state.activeProfileId);
+  const choice = state.profiles.find((p) => p.id === selectedProfileId) ?? profile;
   const node = profile?.nodes.find((n) => n.name === currentNode);
   const vpnApps = state.appRules.filter((r) => r.action === 'vpn').length;
 
@@ -200,14 +201,14 @@ export function Home() {
                   <div className="hero-actions">
                     {state.profiles.length > 1 ? (
                       <label className="select-btn" title="Подписка">
-                        <select value={state.activeProfileId ?? ''} onChange={(e) => run('profile:select', e.target.value)}>
+                        <select value={choice?.id ?? ''} onChange={(e) => run('profile:select', e.target.value)}>
                           {state.profiles.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
                             </option>
                           ))}
                         </select>
-                        <span>{profile.name}</span> ▾
+                        <span>{choice?.name}</span> ▾
                       </label>
                     ) : (
                       <span className="muted">«{profile.name}»</span>

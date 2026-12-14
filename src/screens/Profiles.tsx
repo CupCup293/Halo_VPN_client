@@ -7,7 +7,7 @@ import { useHalo } from '../store';
 import { countryCode, formatBytes, formatDate, protocolLabel, timeAgo } from '../util';
 
 export function Profiles() {
-  const { state, run, toast } = useHalo();
+  const { state, selectedProfileId, run, toast } = useHalo();
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const importPending = useRef(false);
@@ -93,7 +93,7 @@ export function Profiles() {
             <ProfileCard
               key={p.id}
               profile={p}
-              active={p.id === state.activeProfileId}
+              active={p.id === selectedProfileId}
               updating={updating}
               renaming={renaming}
               setRenaming={setRenaming}
@@ -105,7 +105,7 @@ export function Profiles() {
             <ProfileCard
               key={merged.id}
               profile={merged}
-              active={merged.id === state.activeProfileId}
+              active={merged.id === selectedProfileId}
               updating={updating}
               renaming={renaming}
               setRenaming={setRenaming}
@@ -196,9 +196,9 @@ function ProfileCard({
   async function copyLink() {
     try {
       await halo.call<void>('clipboard:write', p.url);
-      toast('Ссылка подписки скопирована');
+      toast('Ссылка подписки скопирована', undefined, 'success');
     } catch (error) {
-      toast(error instanceof Error ? error.message : 'Не удалось скопировать ссылку подписки');
+      toast(error instanceof Error ? error.message : 'Не удалось скопировать ссылку подписки', undefined, 'error');
     }
   }
 
@@ -242,7 +242,7 @@ function ProfileCard({
             {p.format} · обновлено {timeAgo(p.updatedAt)}
           </span>
         </div>
-        {active ? <span className="badge">Активна</span> : <span className="badge soft hover-hint">Выбрать</span>}
+        {active ? <span className="badge">{state?.activeProfileId === p.id ? 'Активна' : 'Выбрана'}</span> : <span className="badge soft hover-hint">Выбрать</span>}
       </div>
 
       <div className="profile-stats">
@@ -303,7 +303,7 @@ function ProfileCard({
           {updating === p.id ? <span className="spinner" /> : <Icon name="refresh" size={14} />} Обновить
         </button>
         {pool ? (
-          <button className="btn sm" disabled={!state?.connected || !active || pool.scanning} title={active ? undefined : 'Сначала выберите «Все подписки»'} onClick={() => run('profile:scan')}>
+          <button className="btn sm" disabled={!state?.connected || !active || state.activeProfileId !== p.id || pool.scanning} title={active ? undefined : 'Сначала выберите «Все подписки»'} onClick={() => run('profile:scan')}>
             {pool.scanning ? <span className="spinner" /> : null} Сравнить
           </button>
         ) : (
@@ -318,7 +318,7 @@ function ProfileCard({
         )}
         <span className="spacer" />
         {!p.merged && (
-          <button className="icon-btn" title="Удалить" onClick={() => confirm(`Удалить подписку «${p.name}»?`) && run('profile:remove', p.id)}>
+          <button className="icon-btn" title="Удалить" onClick={() => run('profile:remove', p.id)}>
             <Icon name="trash" size={15} />
           </button>
         )}

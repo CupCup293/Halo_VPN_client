@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Halo VPN</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:10px;color:#ececf1;font:14px/1.5 "Segoe UI",system-ui,sans-serif;--accent:#94a9ff;--tint:#252f57;--ink:#121630}
+.error,.danger{--accent:#ff969e;--tint:#442630;--ink:#321519}
+.success{--accent:#76e3bf;--tint:#173d35}
+main{background:radial-gradient(ellipse at 5% 0%,var(--tint),transparent 65%),#191b23;border:1px solid #373b4c;border-radius:20px;padding:22px 24px;box-shadow:0 3px 9px #0005;max-height:calc(100vh - 20px);display:flex;flex-direction:column}
+header,footer{display:flex;align-items:center;gap:11px;flex-shrink:0}
+header{-webkit-app-region:drag;color:var(--accent);font-weight:650}
+#brand{flex:1}
+svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 6px var(--accent))}
+svg path{display:none}
+.update .refresh,.danger .delete,.error .warning,.info .power,.success .check,.link .chain{display:block}
+article{overflow:auto;overflow-wrap:anywhere;scrollbar-width:thin;scrollbar-color:#454c65 transparent}
+h1{font-size:21px;line-height:1.3;letter-spacing:-.4px;margin:17px 0 0}
+p{white-space:pre-line;color:#b9bfce;margin:10px 0 0;unicode-bidi:plaintext}
+p:empty{display:none}
+footer{justify-content:flex-end;margin-top:24px;flex-wrap:wrap}
+button{border:none;background:#2c303e;color:#eef0f7;border-radius:11px;padding:10px 16px;font:600 14px "Segoe UI",system-ui;cursor:pointer;-webkit-app-region:no-drag}
+button:hover{filter:brightness(1.15)}
+button:focus-visible{outline:2px solid #9faeff;outline-offset:2px}
+#accept{background:var(--accent);color:var(--ink)}
+#dismiss{font:22px/1 "Segoe UI";color:#afb6cc;background:none;padding:4px 8px}
+#dismiss:hover{background:#ffffff14}
+.notice main{padding:14px 18px;cursor:pointer;border-radius:16px}
+.notice header{-webkit-app-region:no-drag;font-size:13px}
+.notice h1{font-size:14px;font-weight:500;line-height:1.4;margin:6px 0 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.notice footer{display:none}
+.notice svg{width:19px;height:19px}
+@media(prefers-reduced-motion:no-preference){main{animation:appear .18s ease-out}@keyframes appear{from{opacity:.3;transform:translateY(4px)}}}
+</style>
+</head>
+<body>
+<main id="card" role="alertdialog" aria-labelledby="message" aria-describedby="detail">
+<header>
+<svg viewBox="0 0 24 24" aria-hidden="true">
+<path class="power" d="M12 2v10M6 5a9 9 0 1 0 12 0"/>
+<path class="refresh" d="M20 11a8 8 0 0 0-15-3M4 4v5h5m-5 4a8 8 0 0 0 15 3m1 4v-5h-5"/>
+<path class="delete" d="M4 7h16M9 7V4h6v3m-9 0 1 14h10l1-14m-8 4v6m4-6v6"/>
+<path class="warning" d="M12 3 2 20h20ZM12 10v4m0 3v.1"/>
+<path class="chain" d="m9 15 6-6m-5 1-1 0-5 5a4 4 0 0 0 6 6l4-4m0-3 6-6a4 4 0 0 0-6-6l-4 4"/>
+<path class="check" d="m4 12 5 5L20 6"/>
+</svg>
+<span id="brand"></span>
+<button id="dismiss" aria-label="Закрыть">×</button>
+</header>
+<article><h1 id="message"></h1><p id="detail"></p></article>
+<footer><button id="cancel"></button><button id="accept"></button></footer>
+</main>
+</body></html>

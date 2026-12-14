@@ -1,8 +1,9 @@
 // Главный процесс Halo: окно, трей, подписки, ядро mihomo и связь с интерфейсом.
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, Notification, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, clipboard } = require('electron');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
+const { ask, desktopNotice } = require('./popup.cjs');
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { createApplicationCatalog } = require('./app-catalog.cjs');
@@ -126,7 +127,15 @@ function coreBin() {
   return resource(app.isPackaged ? 'core' : 'core-linux', 'mihomo');
 }
 
+function visibleWindow() {
+  return win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !win.webContents.isLoadingMainFrame();
+}
+
 function send(channel, payload) {
+  if (channel === 'error' && !visibleWindow() && !quitting) {
+    notify(APP_NAME, payload.message, 'error');
+    return;
+  }
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
@@ -907,13 +916,15 @@ async function toggle() {
     if (connected) await userDisconnect();
     else await connect();
   } catch (e) {
-    notify(APP_NAME, e.message);
     send('error', { message: e.message, code: e.code });
   }
 }
 
-function notify(title, body) {
-  if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
+function notify(title, message, kind = 'error') {
+  if (quitting || process.env.HALO_SNAP) return;
+  const notice = { title, message, kind };
+  if (visibleWindow()) send('notice', notice);
+  else desktopNotice(notice, showWindow).catch(() => send('notice', notice));
 }
 
 // ---------- Подписки ----------
@@ -1249,7 +1260,7 @@ function checkSubscriptionAlerts() {
       const last = notified.get(key);
       if (last === undefined || now - last >= 864e5) {
         notified.set(key, now);
-        notify('Подписка', message);
+        notify('Подписка', message, 'info');
       }
     }
   }
@@ -1267,18 +1278,14 @@ async function handleDeepLink(argv) {
     if (store.data.profiles.some((p) => p.url === sub)) return;
     // Ссылку halo:// может открыть любой сайт, поэтому подписку добавляем только с согласия пользователя.
     const name = (u.searchParams.get('name') || '').trim().slice(0, 60);
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'question',
-      buttons: ['Добавить', 'Отмена'],
-      defaultId: 0,
-      cancelId: 1,
-      title: APP_NAME,
+    const accepted = await ask(win, {
+      kind: 'link', title: 'Halo VPN · Подписки', accept: 'Добавить', cancel: 'Отмена',
       message: 'Добавить подписку?',
       detail: `${name ? `${name}\n` : ''}${new URL(sub).host}\n\nДобавляйте только подписки от провайдера, которому доверяете.`,
     });
-    if (response !== 0) return;
+    if (!accepted) return;
     await addProfile(sub, name || undefined);
-    notify(APP_NAME, 'Подписка добавлена');
+    notify(APP_NAME, 'Подписка добавлена', 'success');
   } catch (e) {
     send('error', { message: e.message });
   }
@@ -1369,6 +1376,7 @@ async function snapshots(dir) {
 
 function showWindow() {
   if (!win) createWindow();
+  if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
 }
@@ -1552,8 +1560,7 @@ async function autoConnect() {
     } catch (e) {
       if (generation !== autoConnectGeneration || quitting) return;
       if (e.code === 'NEED_ADMIN' || e.code === 'NEED_SERVICE_UPDATE' || e.code === 'NEED_TUN_PRIVILEGES' || attempt === 6) {
-        notify(APP_NAME, `Не удалось подключиться автоматически: ${e.message}`);
-        send('error', { message: e.message, code: e.code });
+        send('error', { message: `Не удалось подключиться автоматически: ${e.message}`, code: e.code });
         return;
       }
       await new Promise((r) => setTimeout(r, 5000));
@@ -1746,49 +1753,58 @@ function registerIpc() {
   handle('profile:update', (id) => (id === MERGED ? updateAllProfiles() : refreshProfile(id)));
   handle('profile:updateAll', updateAllProfiles);
   handle('profile:scan', scanSubscriptions);
-  handle('profile:remove', (id) => serial(async () => {
-    if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
-    const index = store.data.profiles.findIndex((profile) => profile.id === id);
-    if (index < 0) return;
-    const removed = store.data.profiles[index];
-    const previous = store.data.activeProfileId;
-    const beforePreferred = preferredSubscription;
-    const affectsActive = previous === id || previous === MERGED;
-    if (core.running && store.data.profiles.length === 1) await disconnectNow();
-    store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
-    if (previous === id || (previous === MERGED && store.data.profiles.length < 2)) {
-      store.data.activeProfileId = store.data.profiles[0]?.id || null;
-    }
-    if (preferredSubscription === id) preferredSubscription = null;
-    try {
-      if (affectsActive) {
-        await applyConfig();
-        await applySelectedNode();
+  handle('profile:remove', async (id) => {
+    const target = store.data.profiles.find((profile) => profile.id === id);
+    if (!target) return;
+    if (!await ask(win, {
+      kind: 'danger', title: 'Halo VPN · Подписки', message: 'Удалить подписку?',
+      detail: `«${target.name}» исчезнет из Halo. Чтобы добавить подписку снова, понадобится её ссылка.`,
+      accept: 'Удалить', cancel: 'Отмена',
+    })) return;
+    return serial(async () => {
+      if (id === MERGED) throw new Error('«Все подписки» исчезнут сами, когда останется одна подписка');
+      const index = store.data.profiles.findIndex((profile) => profile.id === id);
+      if (index < 0) return;
+      const removed = store.data.profiles[index];
+      const previous = store.data.activeProfileId;
+      const beforePreferred = preferredSubscription;
+      const affectsActive = previous === id || previous === MERGED;
+      if (core.running && store.data.profiles.length === 1) await disconnectNow();
+      store.data.profiles = store.data.profiles.filter((p) => p.id !== id);
+      if (previous === id || (previous === MERGED && store.data.profiles.length < 2)) {
+        store.data.activeProfileId = store.data.profiles[0]?.id || null;
       }
-      store.save();
-    } catch (error) {
-      store.data.profiles.splice(index, 0, removed);
-      store.data.activeProfileId = previous;
-      preferredSubscription = beforePreferred;
-      const failures = [];
-      if (affectsActive) {
-        try {
+      if (preferredSubscription === id) preferredSubscription = null;
+      try {
+        if (affectsActive) {
           await applyConfig();
           await applySelectedNode();
-        } catch (restoreError) {
-          failures.push(restoreError.message);
         }
+        store.save();
+      } catch (error) {
+        store.data.profiles.splice(index, 0, removed);
+        store.data.activeProfileId = previous;
+        preferredSubscription = beforePreferred;
+        const failures = [];
+        if (affectsActive) {
+          try {
+            await applyConfig();
+            await applySelectedNode();
+          } catch (restoreError) {
+            failures.push(restoreError.message);
+          }
+        }
+        try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+        broadcast();
+        const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
+        throw new Error(`Подписка не удалена: ${error.message}${reason}`, { cause: error });
       }
-      try { store.save(); } catch (restoreError) { failures.push(restoreError.message); }
+      delete subscriptionScores[id];
+      notified.delete(`${id}:quota`);
+      notified.delete(`${id}:expire`);
       broadcast();
-      const reason = failures.length ? `. Не удалось восстановить: ${failures.join(' / ')}` : '';
-      throw new Error(`Подписка не удалена: ${error.message}${reason}`, { cause: error });
-    }
-    delete subscriptionScores[id];
-    notified.delete(`${id}:quota`);
-    notified.delete(`${id}:expire`);
-    broadcast();
-  }));
+    });
+  });
   handle('profile:select', (id) => serial(() => selectProfile(id)));
   handle('apps:wifi', async () => (await currentUplinks()).wifi || null);
   handle('apps:adapters', currentAdapters);
@@ -2218,17 +2234,12 @@ function createUpdater() {
     updater,
     enabled: () => store.data.settings.autoUpdateApp && !quitting && !process.env.HALO_SNAP,
     session: () => connected ? connectedAt : null,
-    confirm: async (version, automatic) => {
-      const options = {
-        type: 'question', title: APP_NAME,
-        message: `Перезапустить Halo VPN для обновления до версии ${version}?`,
-        detail: 'Соединение прервётся на время установки. После перезапуска Halo попробует подключиться снова.',
-        buttons: ['Перезапустить и обновить', automatic ? 'При отключении' : 'Отмена'],
-        defaultId: 1, cancelId: 1, noLink: true,
-      };
-      const answer = win?.isVisible() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
-      return answer.response === 0;
-    },
+    confirm: (version, automatic) => ask(win, {
+      kind: 'update', title: 'Halo VPN · Обновление',
+      message: `Перезапустить Halo VPN для обновления до версии ${version}?`,
+      detail: 'Соединение прервётся на время установки. После перезапуска Halo попробует подключиться снова.',
+      accept: 'Перезапустить и обновить', cancel: automatic ? 'При отключении' : 'Отмена',
+    }),
     prepare: () => stageRecovery(updater.state.current),
     commit: installUpdateNow,
   });
@@ -2248,11 +2259,11 @@ function createUpdater() {
     if (statusChanged && state.status === 'available' && !(appUpdates.checking && state.canInstall) && store.data.updateNotified !== state.latest) {
       store.data.updateNotified = state.latest;
       try { store.save(); } catch { /* the notification cache doesn't invalidate the release */ }
-      try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`); }
+      try { notify(APP_NAME, `Доступна новая версия ${state.latest}. Обновить можно в настройках.`, 'update'); }
       catch { /* the release is still shown in Settings */ }
     }
     if (statusChanged && state.status === 'ready' && !appUpdates.checking) {
-      try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`); }
+      try { notify(APP_NAME, `Обновление ${state.latest} скачано. Установите его из настроек или меню в трее.`, 'update'); }
       catch { /* a notification error must not turn a verified installer into a download error */ }
     }
     broadcast();
@@ -2504,8 +2515,11 @@ app.whenReady().then(async () => {
   startupReady = true;
   acceptLaunch(process.argv);
   for (const { argv, raiseWindow } of pendingLaunches.splice(0)) acceptLaunch(argv, raiseWindow);
-}).catch((error) => {
-  dialog.showErrorBox('Halo VPN не запустился', error?.message || String(error));
+}).catch(async (error) => {
+  const message = 'Halo VPN не запустился';
+  const detail = error?.message || String(error);
+  try { await ask(null, { kind: 'error', title: APP_NAME, message, detail, accept: 'Закрыть' }); }
+  catch { dialog.showErrorBox(message, detail); }
   app.quit();
 });
 

@@ -31,9 +31,9 @@ export function Settings() {
   const copyGeoReport = async () => {
     try {
       await halo.call<void>('clipboard:write', geoReport);
-      toast('Отчёт скопирован');
+      toast('Отчёт скопирован', undefined, 'success');
     } catch {
-      toast('Не удалось скопировать отчёт');
+      toast('Не удалось скопировать отчёт', undefined, 'error');
     }
   };
 
@@ -76,7 +76,7 @@ export function Settings() {
                   if (port !== null) {
                     const value = port.trim();
                     const n = Number(value);
-                    if (!/^\d+$/.test(value) || n < 1024 || n > 65535) toast('Порт должен быть целым числом от 1024 до 65535');
+                    if (!/^\d+$/.test(value) || n < 1024 || n > 65535) toast('Порт должен быть целым числом от 1024 до 65535', undefined, 'error');
                     else if (n !== s.mixedPort) set({ mixedPort: n });
                   }
                   setPort(null);
@@ -320,9 +320,9 @@ function UpdateRow() {
   const copyUpdateReport = async () => {
     try {
       await halo.call<void>('clipboard:write', report);
-      toast('Отчёт скопирован');
+      toast('Отчёт скопирован', undefined, 'success');
     } catch {
-      toast('Не удалось скопировать отчёт');
+      toast('Не удалось скопировать отчёт', undefined, 'error');
     }
   };
   return (
@@ -396,9 +396,9 @@ function ServiceRow() {
     setBusy(true);
     try {
       await halo.call(channel);
-      toast(done);
+      toast(done, undefined, 'success');
     } catch (e) {
-      toast((e as Error).message);
+      toast((e as Error).message, undefined, 'error');
     } finally {
       setBusy(false);
     }

@@ -35,8 +35,8 @@ export function TitleBar() {
 }
 
 export function Sidebar() {
-  const { screen, go, state } = useHalo();
-  const profile = state?.profiles.find((p) => p.id === state.activeProfileId);
+  const { screen, go, state, selectedProfileId } = useHalo();
+  const profile = state?.profiles.find((p) => p.id === selectedProfileId);
   const used = profile?.usage ? profile.usage.upload + profile.usage.download : 0;
   const total = profile?.usage?.total || 0;
   return (

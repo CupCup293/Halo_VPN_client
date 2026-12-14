@@ -251,7 +251,10 @@ export interface Connection {
   rulePayload: string;
 }
 
+export type NoticeKind = 'error' | 'success' | 'info' | 'update';
+
 interface HaloBridge {
+  onNotice?(cb: (notice: { title: string; message: string; kind: NoticeKind }) => void): () => void;
   call<T = unknown>(channel: string, ...args: unknown[]): Promise<T>;
   onState(cb: (s: State) => void): () => void;
   onTraffic(cb: (t: Traffic) => void): () => void;

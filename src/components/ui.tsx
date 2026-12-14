@@ -2,6 +2,7 @@
 import { motion, AnimatePresence } from 'framer-motion';
 import { useRef, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react';
 import * as Flags from 'country-flag-icons/react/3x2';
+import type { Toast } from '../store';
 import { countryCode } from '../util';
 
 const ICONS: Record<string, ReactNode> = {
@@ -199,27 +200,34 @@ export function Collapse({ open, children, className = '' }: { open: boolean; ch
 export const listVariants = { hidden: {}, show: {} };
 export const itemVariants = { hidden: {}, show: {} };
 
-export function Toasts({ items, onClose }: { items: { id: number; message: string; action?: { label: string; run: () => void } }[]; onClose: (id: number) => void }) {
+const noticeIcons = { error: 'warning', info: 'power', success: 'check', update: 'refresh' };
+const noticeTitles = { error: 'Ошибка', info: 'Halo VPN', success: 'Готово', update: 'Обновление' };
+
+export function Toasts({ items, onClose }: { items: Toast[]; onClose: (id: number) => void }) {
   return (
     <div className="toasts">
       <AnimatePresence>
         {items.map((t) => (
           <motion.div
             key={t.id}
-            className="toast"
+            className={`toast toast-${t.kind}`}
+            role={t.kind === 'error' ? 'alert' : 'status'}
             layout="position"
             initial={{ opacity: 0, x: 40, scale: 0.96 }}
             animate={{ opacity: 1, x: 0, scale: 1, transition: { type: 'spring', stiffness: 400, damping: 30 } }}
             exit={{ opacity: 0, x: 40, scale: 0.96, transition: { duration: 0.18, ease: 'easeIn' } }}
           >
-            <Icon name="warning" size={18} className="toast-icon" />
-            <span>{t.message}</span>
+            <span className="toast-icon"><Icon name={noticeIcons[t.kind]} size={18} /></span>
+            <div className="toast-copy">
+              <strong>{t.title && t.title !== 'Halo VPN' ? t.title : noticeTitles[t.kind]}</strong>
+              <span>{t.message}</span>
+            </div>
             {t.action && (
-              <button className="btn btn-accent sm" onClick={t.action.run}>
+              <button className="btn btn-accent sm" onClick={() => { onClose(t.id); t.action?.run(); }}>
                 {t.action.label}
               </button>
             )}
-            <button className="icon-btn" onClick={() => onClose(t.id)}>
+            <button className="icon-btn" aria-label="Закрыть уведомление" onClick={() => onClose(t.id)}>
               <Icon name="x" size={14} />
             </button>
           </motion.div>
