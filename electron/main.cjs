@@ -1341,7 +1341,19 @@ async function snapshots(dir) {
   fs.mkdirSync(dir, { recursive: true });
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await wait(1500);
-  const count = await win.webContents.executeJavaScript('document.querySelectorAll(".nav-item").length');
+  let count = 0;
+  let skipped = false;
+  for (let attempt = 0; attempt < 50 && !count; attempt++) {
+    if (!skipped && await win.webContents.executeJavaScript('Boolean(document.querySelector(".welcome-skip"))')) {
+      fs.writeFileSync(path.join(dir, 'welcome.png'), (await win.webContents.capturePage()).toPNG());
+      await win.webContents.executeJavaScript('document.querySelector(".welcome-skip").click()');
+      skipped = true;
+    }
+    await wait(100);
+    count = await win.webContents.executeJavaScript('document.querySelectorAll(".nav-item").length');
+  }
+  if (!count) throw new Error('В окне Halo не появилось меню навигации');
+
   for (let i = 0; i < count; i++) {
     await win.webContents.executeJavaScript(`document.querySelectorAll('.nav-item')[${i}].click()`);
     await wait(1200);
