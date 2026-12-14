@@ -278,7 +278,7 @@ function updateProgress(u: UpdateState | null | undefined) {
   return typeof ratio === 'number' && Number.isFinite(ratio) ? Math.min(100, Math.max(0, Math.round(ratio * 100))) : 0;
 }
 
-function updateHint(u: UpdateState | null | undefined) {
+export function updateHint(u: UpdateState | null | undefined) {
   if (!u) return 'Проверка обновлений недоступна';
   if (u.preparingRecovery) {
     const pct = typeof u.recoveryProgress === 'number' ? ` · ${Math.round(u.recoveryProgress * 100)}%` : '';

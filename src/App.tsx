@@ -39,7 +39,7 @@ function Workspace() {
     if (!state?.firstLaunch || state.profiles.length || screen !== 'home') return false;
     try { return localStorage.getItem('halo:welcomed') !== '1'; } catch { return true; }
   });
-  if (screen === 'welcome' || (first && !state?.profiles.length)) {
+  if (screen === 'welcome' || first) {
     const leave = (next: Screen) => {
       if (screen !== 'welcome') {
         try { localStorage.setItem('halo:welcomed', '1'); } catch { /* session only */ }
@@ -47,7 +47,7 @@ function Workspace() {
       }
       go(next);
     };
-    return <Welcome onClose={() => leave('home')} onAdd={() => leave('profiles')} />;
+    return <Welcome onClose={() => leave('home')} />;
   }
   const Current = SCREENS[screen];
   return (

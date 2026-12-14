@@ -1,6 +1,6 @@
 {
   "name": "halo-vpn",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "description": "Halo VPN",
   "main": "electron/main.cjs",
   "private": true,

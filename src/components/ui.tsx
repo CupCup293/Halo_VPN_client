@@ -1,6 +1,6 @@
 // Общие элементы интерфейса: иконки, переключатель, сегменты, флаг, график.
 import { motion, AnimatePresence } from 'framer-motion';
-import { useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { useRef, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react';
 import * as Flags from 'country-flag-icons/react/3x2';
 import { countryCode } from '../util';
 
@@ -66,9 +66,9 @@ export function Icon({ name, size = 18, className }: { name: keyof typeof ICONS 
   );
 }
 
-export function Toggle({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+export function Toggle({ on, onChange, disabled, label }: { label?: string; on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
-    <button className={`toggle ${on ? 'on' : ''}`} disabled={disabled} onClick={() => onChange(!on)} aria-pressed={on}>
+    <button aria-label={label} className={`toggle ${on ? 'on' : ''}`} disabled={disabled} onClick={() => onChange(!on)} aria-pressed={on}>
       <motion.span className="knob" layout transition={{ type: 'spring', stiffness: 600, damping: 32 }} />
     </button>
   );
@@ -255,14 +255,15 @@ export function PingSlider({ label, value, disabled, onSave }: {
   return (
     <label className="ping-slider">
       <span className="row-between"><b>{label}</b><span className="mono accent">{ms} мс</span></span>
-      <input type="range" min="0" max="500" step="10" value={ms} disabled={disabled || saving}
+      <input type="range" style={{ '--ping-fill': (ms / 5) + '%' } as CSSProperties} min="0" max="500" step="10" value={ms} disabled={disabled || saving}
         aria-label={label} aria-valuetext={ms + ' мс'}
         onChange={(e) => setDraft(e.currentTarget.valueAsNumber)}
         onPointerUp={(e) => void commit(e.currentTarget)}
         onKeyUp={(e) => void commit(e.currentTarget)}
         onPointerCancel={() => setDraft(null)}
         onBlur={(e) => void commit(e.currentTarget)} />
-      <span className="muted">Смена работающего сервера, если другой быстрее более чем на {ms} мс.</span>
+      <span className="ping-scale" aria-hidden="true">{[0, 100, 200, 300, 400, 500].map((n) => <span key={n}>{n}</span>)}</span>
+      <span className="muted">Halo сменит сервер, если пинг другого узла ниже более чем на {ms} мс.</span>
     </label>
   );
 }

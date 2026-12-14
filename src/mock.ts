@@ -120,6 +120,16 @@ export function installMock() {
           set({ settings: { ...state.settings, ...p, categories: { ...state.settings.categories, ...(p.categories || {}) } } });
           return state as T;
         }
+        case 'clipboard:read':
+          return '' as T;
+        case 'profile:add': {
+          const id = crypto.randomUUID();
+          set({ profiles: [...state.profiles, { ...state.profiles[0], id, name: 'Демо-подписка', url: String(args[0]) }] });
+          return id as T;
+        }
+        case 'service:enable-tun':
+          set({ settings: { ...state.settings, tun: true }, service: { installed: true, running: true, outdated: false } });
+          return undefined as T;
         case 'service:install':
           await new Promise((r) => setTimeout(r, 900));
           set({ service: { installed: true, running: true, outdated: false } });
