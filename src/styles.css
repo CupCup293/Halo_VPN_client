@@ -459,3 +459,32 @@ nav { display: flex; flex-direction: column; gap: 2px; }
   }
   @keyframes ambient-halo { from { opacity: .3; } to { opacity: 1; } }
 }
+
+/* Световые акценты для приветствия и навигации */
+.halo-lights { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: -1; }
+.halo-lights i { position: absolute; width: 3px; height: 3px; border-radius: 50%; background: #d3ebff; box-shadow: 0 0 7px 2px #779aff91; opacity: .48; }
+.halo-lights i:nth-child(3n) { width: 5px; height: 5px; background: #9ab4ff; }
+.halo-lights i:nth-child(4n) { border-radius: 0; width: 2px; height: 8px; }
+@media (prefers-reduced-motion: no-preference) {
+  .halo-lights i { animation: drifting-light 9s ease-in-out infinite; }
+  @keyframes drifting-light {
+    0% { opacity: 0; transform: translate(-8px, 42px) rotate(20deg) scale(.5); }
+    38% { opacity: .78; transform: translate(12px, 0) rotate(-8deg) scale(1); }
+    66% { opacity: .4; }
+    100% { opacity: 0; transform: translate(-6px, -68px) rotate(28deg) scale(.5); }
+  }
+  .welcome-steps li[aria-current] span { animation: step-light .36s ease-out; }
+  @keyframes step-light { from { transform: scale(.8); box-shadow: 0 0 0 10px #9fbaff40; } }
+  .nav-icon { transition: color .18s, transform .18s; }
+  .nav-item:hover .nav-icon { transform: translateX(2px); color: var(--accent-2); }
+  .nav-item.active .nav-icon { filter: drop-shadow(0 0 5px #7896ff80); }
+  .nav-pill { background: linear-gradient(100deg, #242c4b, var(--card)); }
+  .power.on::after { content: ''; pointer-events: none; position: absolute; inset: 0; border-radius: inherit;
+    box-shadow: 0 0 36px #739bff77; animation: power-glow 3.8s ease-in-out alternate infinite; }
+  @keyframes power-glow { from { opacity: .35; } to { opacity: 1; } }
+  .node:hover { box-shadow: 0 4px 18px #090f233d; }
+  .welcome-actions .btn { position: relative; overflow: hidden; }
+  .welcome-actions .btn::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(115deg, transparent 30%, #ffffff55, transparent 70%); transform: translateX(-120%); }
+  .welcome-actions .btn:hover::after { transition: transform .6s ease-out; transform: translateX(120%); }
+}

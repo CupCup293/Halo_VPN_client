@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { halo } from '../api';
 import { Icon, Toggle } from '../components/ui';
 import { useHalo } from '../store';
@@ -34,7 +34,13 @@ function Orbit() {
   );
 }
 
-const steps = ['Подписка', 'Подключение', 'Обновления'];
+const baseSteps = ['Подписка', 'Подключение'];
+const lights = Array.from({ length: 22 }, (_, i) => ({
+  left: (i % 2 ? 72 : 2) + ((i * 13.73) % 26) + '%',
+  top: 8 + ((i * 23.89) % 89) + '%',
+  animationDuration: 6 + (i % 7) + 's',
+  animationDelay: -(i * 1.53) + 's',
+}));
 
 export function Welcome({ onClose }: { onClose: () => void }) {
   const { state } = useHalo();
@@ -44,10 +50,16 @@ export function Welcome({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
   const lock = useRef(false);
-  if (!state) return null;
+  const update = state?.update;
+  const newer = Boolean(update?.latest && update.latest !== update.current &&
+    ['available', 'downloading', 'ready', 'error'].includes(update.status));
+  const steps = newer ? [...baseSteps, 'Обновления'] : baseSteps;
+  useEffect(() => {
+    if (step === 2 && !newer) onClose();
+  }, [step, newer, onClose]);
+  if (!state || (step === 2 && !newer)) return null;
   const windows = state.platform === 'win32';
   const tunReady = state.settings.tun && (!windows || (state.service.running && !state.service.outdated));
-  const update = state.update;
   const updating = update?.preparingRecovery || update?.status === 'checking' || update?.status === 'downloading';
   const auto = state.settings.autoUpdateApp;
   const next = (page: number) => { setError(''); setStep(page); };
@@ -91,6 +103,9 @@ export function Welcome({ onClose }: { onClose: () => void }) {
   const updateLabels = { check: 'Проверить сейчас', download: 'Скачать', install: 'Установить и перезапустить', page: 'Открыть релиз' };
   return (
     <main className="welcome page-in">
+      <div className="halo-lights" aria-hidden="true">
+        {lights.map((style, index) => <i key={index} style={style} />)}
+      </div>
       <ol className="welcome-steps" aria-label="Начальная настройка">
         {steps.map((label, index) => (
           <li key={label} aria-current={index === step ? 'step' : undefined} className={index <= step ? 'lit' : ''}>
@@ -138,12 +153,12 @@ export function Welcome({ onClose }: { onClose: () => void }) {
                 else await halo.call('settings:set', { tun: true });
                 next(2);
               });
-            }}>{busy || (tunReady ? 'Далее' : windows ? 'Включить службу и TUN' : 'Включить TUN')}</button>
+            }}>{busy || (tunReady ? (newer ? 'Далее' : 'Готово') : windows ? 'Включить службу и TUN' : 'Включить TUN')}</button>
           </div>
         </>}
         {step === 2 && <>
           <div className="setup-icon"><Icon name="refresh" size={42} /></div>
-          <h1>Обновления <span>Halo VPN</span></h1>
+          <h1>Доступна версия <span>Halo VPN {update?.latest}</span></h1>
           <p>{windows ? 'С автообновлением Halo проверяет версию каждые 6 часов. При активном VPN запросит перезапуск, при отключённом установит обновление автоматически.'
             : 'Halo может проверять версию каждые 6 часов. В Linux установка выполняется вручную.'}</p>
           <div className="setup-options">

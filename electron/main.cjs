@@ -2456,7 +2456,12 @@ app.whenReady().then(async () => {
   setInterval(() => autoUpdateProfiles().then(checkSubscriptionAlerts), 3600e3);
   refreshConflicts().catch(() => {});
   setInterval(() => refreshConflicts().catch(() => {}), 30000);
-  setTimeout(scheduledUpdateCheck, 20000);
+  // During first-run setup, discover releases without interrupting import or TUN with a restart.
+  if (store.firstLaunch && !process.env.HALO_SNAP) {
+    updater.check().catch(() => { /* first-run setup remains usable offline */ });
+  } else {
+    setTimeout(scheduledUpdateCheck, 20000);
+  }
   // Списки блокировок: первая проверка через минуту (после автоподключения — уже через VPN), затем раз в час.
   setTimeout(scheduledGeoUpdate, 60000);
   setInterval(scheduledGeoUpdate, 3600e3);

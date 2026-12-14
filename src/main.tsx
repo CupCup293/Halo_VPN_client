@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MotionGlobalConfig } from 'framer-motion';
+import { MotionConfig, MotionGlobalConfig } from 'framer-motion';
 import { App } from './App';
 import { HaloProvider } from './store';
 // Шрифты вшиты в приложение: без интернета (и без доступа к Google Fonts) интерфейс выглядит так же.
@@ -15,8 +15,10 @@ if (new URLSearchParams(location.search).has('static')) MotionGlobalConfig.skipA
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <HaloProvider>
-      <App />
-    </HaloProvider>
+    <MotionConfig reducedMotion="user">
+      <HaloProvider>
+        <App />
+      </HaloProvider>
+    </MotionConfig>
   </StrictMode>,
 );

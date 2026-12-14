@@ -7,9 +7,11 @@ const ts = require('typescript');
 function setup(clipboard, options = {}) {
   const calls = [];
   const state = { platform: options.platform || 'win32', profiles: [], settings: {}, service: {} };
+  state.update = options.update ?? { current: '2.1.6', status: 'available', latest: '2.1.7', canInstall: true };
   const hooks = [];
   let cursor = 0;
   const react = {
+    useEffect(fn) { fn(); },
     useRef(current) { return hooks[cursor++] ||= { current }; },
     useState(initial) {
       const index = cursor++;
@@ -103,4 +105,20 @@ test('Linux enables TUN through settings without Windows service calls', async (
   f.primary().onClick();
   await tick();
   assert.deepEqual(f.calls.at(-1), ['settings:set', { tun: true }]);
+});
+
+test('no update step for missing, current, checking or failed metadata', async () => {
+  for (const update of [
+    { status: 'idle' }, { status: 'checking' }, { status: 'error' },
+    { status: 'latest', current: '2.1.7', latest: '2.1.6' },
+    { status: 'latest', current: '2.1.7', latest: '2.1.7' },
+  ]) {
+    const f = setup('https://example.test/sub', { update });
+    assert.equal(f.elements('li').length, 2);
+    f.primary().onClick();
+    await tick();
+    f.elements('button').find((b) => b.children === 'Пропустить').onClick();
+    assert.equal(f.elements('button').length, 0);
+    assert.deepEqual(f.calls.at(-1), ['close']);
+  }
 });
