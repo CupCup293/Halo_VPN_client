@@ -200,7 +200,7 @@ export function Apps() {
                   {state.connected && state.decisions?.[a.process.toLowerCase()]?.action === 'block' && <span className="muted">Заблокировано</span>}
                   <Segmented
                     size="sm"
-                    accent={a.action === 'vpn'}
+                    accentValue="vpn"
                     value={a.action}
                     options={optionsFor(a.action).map((option) => cached ? { ...option, disabled: true } : option)}
                     allowReselect={!savedRules.has(a.process.toLowerCase())}

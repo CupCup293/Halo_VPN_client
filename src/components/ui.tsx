@@ -79,7 +79,7 @@ export function Segmented<T extends string>({
   options,
   onChange,
   size = 'md',
-  accent,
+  accentValue,
   allowReselect,
 }: {
   value: T;
@@ -87,13 +87,23 @@ export function Segmented<T extends string>({
   onChange: (v: T) => unknown;
   allowReselect?: boolean;
   size?: 'sm' | 'md';
-  accent?: boolean;
+  accentValue?: T;
 }) {
   const [pending, setPending] = useState<T | null>(null);
   const latest = useRef<T | null>(null);
   const request = useRef<Promise<unknown> | null>(null);
-  async function select(next: T) {
+  const selected = pending ?? value;
+  async function select(next: T, button: HTMLButtonElement) {
     if (latest.current === next || (!allowReselect && latest.current === null && next === value)) return;
+    // Capture only the clicked control, before React moves the thumb.
+    const from = button.parentElement?.querySelector<HTMLButtonElement>('button.active');
+    if (from && from !== button && button.offsetWidth) {
+      button.style.setProperty('--slide-x', (from.offsetLeft - button.offsetLeft) + 'px');
+      button.style.setProperty('--slide-scale', String(from.offsetWidth / button.offsetWidth));
+    } else {
+      button.style.removeProperty('--slide-x');
+      button.style.removeProperty('--slide-scale');
+    }
     const result = onChange(next);
     if (!(result instanceof Promise)) return;
     request.current = result;
@@ -112,13 +122,14 @@ export function Segmented<T extends string>({
   return (
     <div aria-busy={pending !== null} className={`segmented ${size}`} title={options.find((option) => option.disabled)?.title}>
       {options.map((o) => (
-        <button key={o.value} className={o.value === value ? 'active' : ''} disabled={o.disabled} aria-pressed={o.value === value}
+        <button key={o.value} className={o.value === selected ? 'active' : ''} disabled={o.disabled} aria-pressed={o.value === selected}
           data-pending={pending === o.value || undefined} title={pending === o.value ? 'Применяется…' : o.title}
-          style={o.disabled ? { opacity: 0.45 } : undefined} onClick={() => void select(o.value)}>
-          {o.value === value && (
-            <span className={`thumb ${accent ? 'accent' : ''}`} />
+          style={o.disabled ? { opacity: 0.45 } : undefined} onClick={(event) => void select(o.value, event.currentTarget)}>
+          {o.value === selected && (
+            <span className={`thumb ${o.value === accentValue ? 'accent' : ''}`} />
           )}
           <span className="label">{o.label}</span>
+          {pending === o.value && <span className="applying" role="status" aria-label="Применяется…" />}
         </button>
       ))}
     </div>

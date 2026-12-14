@@ -307,12 +307,16 @@ test('routing buttons indicate slow changes, suppress duplicates and ignore stal
     return Segmented({ value: 'blocked', options, onChange: (value) =>
       new Promise((resolve) => calls.push({ value, resolve })) }).props.children.map((el) => el.props);
   }
-  render()[0].onClick();
-  render()[1].onClick();
-  render()[1].onClick();
+  const style = { setProperty() {}, removeProperty() {} };
+  const click = (index) => render()[index].onClick({ currentTarget: { style } });
+  click(0);
+  click(1);
+  click(1);
   assert.equal(render()[1]['data-pending'], true);
-  assert.equal(render()[0]['aria-pressed'], true);
-  render()[2].onClick();
+  assert.equal(render()[0]['aria-pressed'], false);
+  assert.equal(render()[1].className, 'active');
+  click(2);
+  assert.equal(render()[2]['aria-pressed'], true);
   assert.deepEqual(calls.map((c) => c.value), ['except-ru', 'global']);
   calls[0].resolve(true);
   await tick();
