@@ -42,16 +42,16 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <motion.span className={`brand-dot ${state?.connected ? 'live' : ''}`} animate={state?.connected ? { scale: [1, 1.12, 1] } : { scale: 1 }} transition={{ duration: 2.4, repeat: Infinity }} />
+        <span aria-hidden="true" className={`brand-dot ${state?.connected ? 'live' : ''}`} />
         <span>
           Halo <span className="brand-sub">VPN</span>
         </span>
       </div>
       <nav>
         {NAV.map((n) => (
-          <button key={n.id} className={`nav-item ${screen === n.id ? 'active' : ''}`} onClick={() => go(n.id)}>
+          <button key={n.id} aria-current={screen === n.id ? "page" : undefined} className={`nav-item ${screen === n.id ? 'active' : ''}`} onClick={() => go(n.id)}>
             {screen === n.id && <motion.span layoutId="nav-pill" className="nav-pill" transition={{ type: 'spring', stiffness: 500, damping: 38 }} />}
-            <Icon name={n.icon} size={19} className="nav-icon" />
+            <Icon name={n.icon} size={20} className="nav-icon" />
             <span className="nav-label">{n.label}</span>
           </button>
         ))}

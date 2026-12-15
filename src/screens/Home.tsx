@@ -234,7 +234,7 @@ export function Home() {
                 DNS
                 {state.connected && (
                   <button className="link" onClick={checkIp} disabled={ipBusy} title="Проверить IP ещё раз" aria-label="Проверить IP ещё раз">
-                    ↻
+                    <Icon name="refresh" size={14} />
                   </button>
                 )}
               </span>
@@ -246,7 +246,7 @@ export function Home() {
             <div className="row-between">
               <b className="sub">Доступность сервисов</b>
               <button className="btn btn-soft sm" onClick={checkAll} disabled={checking}>
-                {checking ? <span className="spinner" /> : '▶'} {checking ? 'Проверяю…' : okCount !== undefined ? `Доступно ${okCount} из ${services!.length}` : 'Запустить все'}
+                {checking ? <span className="spinner" /> : <Icon name="play" size={14} />} {checking ? 'Проверяю…' : okCount !== undefined ? `Доступно ${okCount} из ${services!.length}` : 'Запустить все'}
               </button>
             </div>
             <motion.div className="services-grid" variants={listVariants} initial="hidden" animate="show" key={services ? 'r' : 'e'}>
@@ -283,7 +283,7 @@ export function Home() {
           <div className="row-between">
             <b className="sub">Быстрый выбор</b>
             <button className="link" onClick={() => go('servers')}>
-              Все серверы →
+              Все серверы <Icon name="arrow" size={15} />
             </button>
           </div>
           <div className="quick-row">
@@ -331,22 +331,19 @@ const PLACEHOLDER: ServiceResult[] = ['YouTube', 'ChatGPT', 'Discord', 'Instagra
 function PowerButton({ on, busy, onClick }: { on: boolean; busy: boolean; onClick: () => void }) {
   return (
     <div className="power-wrap">
-      <AnimatePresence>
-        {on && !busy && (
-          <>
-            <motion.span className="power-ring" initial={{ scale: 1, opacity: 0.5 }} animate={{ scale: 1.45, opacity: 0 }} transition={{ duration: 2.2, repeat: Infinity, ease: 'easeOut' }} />
-            <motion.span className="power-ring" initial={{ scale: 1, opacity: 0.5 }} animate={{ scale: 1.45, opacity: 0 }} transition={{ duration: 2.2, repeat: Infinity, ease: 'easeOut', delay: 1.1 }} />
-          </>
-        )}
-      </AnimatePresence>
-      {busy && <motion.span className="power-spin" animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: 'linear' }} />}
+      <span aria-hidden="true" className="power-track" />
+      {on && !busy && <span aria-hidden="true" className="power-ring" />}
+      {busy && <span aria-hidden="true" className="power-spin" />}
       <motion.button
+        aria-label={on ? 'Отключить VPN' : 'Подключить VPN'}
+        aria-pressed={on}
+        aria-busy={busy}
         className={`power ${on ? 'on' : ''}`}
         onClick={onClick}
         disabled={busy}
         whileHover={{ scale: 1.04 }}
         whileTap={{ scale: 0.94 }}
-        animate={{ boxShadow: on ? '0 0 0 10px rgba(123,147,255,0.12), 0 16px 44px rgba(91,116,255,0.45)' : '0 0 0 10px rgba(255,255,255,0.03), 0 10px 30px rgba(0,0,0,0.35)' }}
+        transition={{ type: "spring", stiffness: 440, damping: 24 }}
       >
         <Icon name="power" size={34} />
         <span>{on ? 'Вкл' : 'Выкл'}</span>
@@ -365,7 +362,7 @@ function TestTile({ icon, label, value, onClick, busy }: { icon: string; label: 
           {value}
         </motion.span>
       </div>
-      {onClick && (busy ? <span className="spinner" /> : <span className="muted">▶</span>)}
+      {onClick && (busy ? <span className="spinner" /> : <Icon name="play" className="muted" size={16} />)}
     </motion.button>
   );
 }
@@ -382,14 +379,14 @@ function SpeedCard() {
       </div>
       <div className="speed-row">
         <div>
-          <span className="accent">↓ Загрузка</span>
+          <span className="accent"><Icon name="transfer" size={15} /> Загрузка</span>
           <span className="mono big">
             {down.value}
             <span className="muted"> {down.unit}</span>
           </span>
         </div>
         <div>
-          <span className="orange">↑ Отдача</span>
+          <span className="orange"><Icon name="transfer" size={15} /> Отдача</span>
           <span className="mono big">
             {up.value}
             <span className="muted"> {up.unit}</span>

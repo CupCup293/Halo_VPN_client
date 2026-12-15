@@ -11,7 +11,10 @@ import { installMock } from './mock';
 
 if (!window.halo) installMock();
 // ?static — без анимаций (для скриншотов и слабых машин).
-if (new URLSearchParams(location.search).has('static')) MotionGlobalConfig.skipAnimations = true;
+if (new URLSearchParams(location.search).has('static')) {
+  MotionGlobalConfig.skipAnimations = true;
+  document.documentElement.dataset.static = 'true';
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

@@ -6,42 +6,44 @@ import type { Toast } from '../store';
 import { countryCode } from '../util';
 
 const ICONS: Record<string, ReactNode> = {
-  home: <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" />,
-  globe: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z" />
-    </>
-  ),
-  route: (
-    <>
-      <circle cx="6" cy="19" r="2.5" />
-      <circle cx="18" cy="5" r="2.5" />
-      <path d="M8.5 19H16a3.5 3.5 0 0 0 0-7H8a3.5 3.5 0 0 1 0-7h7.5" />
-    </>
-  ),
-  apps: (
-    <>
-      <rect x="3.5" y="3.5" width="7" height="7" rx="2" />
-      <rect x="13.5" y="3.5" width="7" height="7" rx="2" />
-      <rect x="3.5" y="13.5" width="7" height="7" rx="2" />
-      <rect x="13.5" y="13.5" width="7" height="7" rx="2" />
-    </>
-  ),
-  cloud: <path d="M7 18h10a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.1 9.6 4.2 4.2 0 0 0 7 18z" />,
-  activity: <path d="M3 12h4l3-8 4 16 3-8h4" />,
-  settings: (
-    <>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
-    </>
-  ),
+  home: <>
+    <path className="tint" d="M3 10.6q0-1 .9-1.7l6.6-5.3q1.5-1.2 3 0l6.6 5.3q.9.7.9 1.7V18a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3Z" />
+    <path className="detail" d="M9 16.8h6" />
+  </>,
+  globe: <>
+    <circle className="tint" cx="12" cy="12" r="9.3" />
+    <ellipse className="detail" cx="12" cy="12" rx="4" ry="9.3" />
+    <path d="M3 12h18" />
+  </>,
+  route: <>
+    <circle className="tint" cx="5.5" cy="19" r="2.6" />
+    <circle className="tint" cx="18.5" cy="5" r="2.6" />
+    <path className="trace" pathLength="1" d="M8.1 19h8.4a3.5 3.5 0 0 0 0-7h-9a3.5 3.5 0 0 1 0-7h8.4" />
+  </>,
+  apps: <>
+    <rect className="tint" x="3" y="3" width="7" height="7" rx="2.2" />
+    <rect className="detail tint" x="14" y="3" width="7" height="7" rx="2.2" />
+    <rect x="3" y="14" width="7" height="7" rx="2.2" />
+    <rect className="tint" x="14" y="14" width="7" height="7" rx="2.2" />
+  </>,
+  cloud: <>
+    <path className="tint" d="M6.7 19a4.8 4.8 0 0 1-.9-9.5 6.4 6.4 0 0 1 12.5-.3 5 5 0 0 1-.8 9.8Z" />
+    <path className="detail" d="M9 12.6l2 2 4-4.3" />
+  </>,
+  activity: <path className="trace" pathLength="1" d="M2 12h4l3.4-8 5.1 16 3.3-8H22" />,
+  settings: <>
+    <path className="tint" d="m10 3 4 0 .7 2.2 1.8.8 2.1-1 2.2 3.6-1.7 1.7v3.4l1.7 1.7-2.2 3.6-2.1-1-1.8.8L14 21h-4l-.7-2.2-1.8-.8-2.1 1-2.2-3.6 1.7-1.7v-3.4L3.2 8.6 5.4 5l2.1 1 1.8-.8Z" />
+    <circle className="detail" cx="12" cy="12" r="3.1" />
+  </>,
   power: (
     <>
       <path d="M12 3v8" />
       <path d="M6.3 6.8a8 8 0 1 0 11.4 0" />
     </>
   ),
+  play: <path d="M7 5.2Q7 3.5 8.5 4.4l11 6.7q1.4.9 0 1.8l-11 6.7Q7 20.5 7 18.8Z" fill="currentColor" fillOpacity=".2" />,
+  arrow: <path d="M3 12h17m-7-7 7 7-7 7" />,
+  transfer: <path d="M12 3v17m-7-7 7 7 7-7M5 4h14" />,
   bolt: <path d="M13 2 4 14h7l-1 8 9-12h-7z" />,
   search: (
     <>
@@ -61,7 +63,7 @@ const ICONS: Record<string, ReactNode> = {
 
 export function Icon({ name, size = 18, className }: { name: keyof typeof ICONS | string; size?: number; className?: string }) {
   return (
-    <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+    <svg aria-hidden="true" data-icon={name} className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       {ICONS[name]}
     </svg>
   );
