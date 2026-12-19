@@ -66,6 +66,7 @@ export function installMock() {
       startHidden: true,
       updateSubsHours: 12,
       updateViaProxy: false,
+      discordPresence: false,
       autoUpdateApp: true,
     },
     appRules: [

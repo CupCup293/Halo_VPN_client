@@ -64,6 +64,7 @@ export interface Settings {
   startHidden: boolean;
   updateSubsHours: number;
   updateViaProxy: boolean;
+  discordPresence: boolean;
   autoUpdateApp: boolean;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "halo-vpn",
-  "version": "2.1.9",
+  "version": "2.1.10",
   "description": "Halo VPN",
   "main": "electron/main.cjs",
   "private": true,
@@ -56,7 +56,7 @@
   },
   "build": {
     "appId": "app.halo.vpn",
-    "productName": "Halo",
+    "productName": "Halo VPN",
     "toolsets": {
       "winCodeSign": "1.1.0"
     },

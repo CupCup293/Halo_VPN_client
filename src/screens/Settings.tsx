@@ -145,6 +145,10 @@ export function Settings() {
               : 'Каждые 6 часов. В Linux установите новую версию со страницы релиза.'}>
               <Toggle on={s.autoUpdateApp ?? true} onChange={(autoUpdateApp) => set({ autoUpdateApp })} />
             </Row>
+            <Row title="Discord Rich Presence" hint="Показывать Halo VPN и время работы в профиле Discord, в том числе в трее. Сервер и IP скрыты.">
+              <Toggle label="Discord Rich Presence" on={!!s.discordPresence}
+                onChange={(discordPresence) => set({ discordPresence })} />
+            </Row>
             <Row title="Режим разработчика" hint="Предпросмотр экрана первого запуска">
               <Toggle on={developer} onChange={(on) => {
                 setDeveloper(on);

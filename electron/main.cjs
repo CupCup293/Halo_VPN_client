@@ -4,6 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const { ask, desktopNotice } = require('./popup.cjs');
+const discord = require('./discord.cjs').createPresence();
 const { Store } = require('./store.cjs');
 const { Core } = require('./core.cjs');
 const { createApplicationCatalog } = require('./app-catalog.cjs');
@@ -1449,10 +1450,12 @@ function setSettings(input) {
 async function setSettingsNow(input) {
   const partial = validate.settingsPatch(input, Object.keys(CATEGORIES));
   const before = store.data.settings;
-  if (Object.keys(partial).length === 1 && partial.autoUpdateApp !== undefined) {
+  const discordChanged = partial.discordPresence !== undefined;
+  if (Object.keys(partial).every(key => ['autoUpdateApp', 'discordPresence'].includes(key))) {
     store.data.settings = { ...before, ...partial };
     try { store.save(); } catch (error) { store.data.settings = before; throw error; }
     broadcast();
+    if (discordChanged) discord.sync(store.data.settings);
     if (partial.autoUpdateApp && !before.autoUpdateApp) scheduledUpdateCheck();
     return publicState();
   }
@@ -1523,13 +1526,14 @@ async function setSettingsNow(input) {
     if (loginRestoreError) throw new Error(`${error.message}. Не удалось восстановить автозапуск: ${loginRestoreError.message}`, { cause: error });
     throw error;
   }
+  if (discordChanged) discord.sync(store.data.settings);
   if (partial.autoUpdateApp === true && !before.autoUpdateApp) scheduledUpdateCheck();
   if (partial.autoUpdateLists === true && !before.autoUpdateLists) scheduledGeoUpdate();
   broadcast();
   return publicState();
 }
 
-/** Автозапуск с Windows: в собранной версии запускаем сам Halo.exe, в разработке — electron с папкой проекта. */
+/** Автозапуск с Windows: в собранной версии запускаем сам Halo VPN.exe, в разработке — electron с папкой проекта. */
 function syncLoginItem(on) {
   if (process.env.HALO_SNAP) return;
   const args = app.isPackaged ? [] : [path.resolve(__dirname, '..')];
@@ -2458,6 +2462,7 @@ app.whenReady().then(async () => {
   tray.on('click', showWindow);
   updateTray();
 
+  discord.sync(store.data.settings);
   try { syncLoginItem(store.data.settings.launchAtLogin); }
   catch (error) { notify(APP_NAME, error.message); }
   refreshService()
@@ -2524,6 +2529,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', (e) => {
+  discord.stop();
   if (quitting) return;
   quitting = true;
   if (core) {

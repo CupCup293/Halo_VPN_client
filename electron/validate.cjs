@@ -57,7 +57,7 @@ function userSites(list, { allowBlock = false } = {}) {
   return out;
 }
 
-const BOOLEAN_SETTINGS = ['tun', 'systemProxy', 'allowLan', 'adblock', 'autoUpdateLists', 'launchAtLogin', 'autoConnect', 'smartReserve', 'startHidden', 'updateViaProxy', 'autoUpdateApp'];
+const BOOLEAN_SETTINGS = ['tun', 'systemProxy', 'allowLan', 'adblock', 'autoUpdateLists', 'launchAtLogin', 'autoConnect', 'smartReserve', 'startHidden', 'updateViaProxy', 'autoUpdateApp', 'discordPresence'];
 const ENUMS = { mode: ['blocked', 'except-ru', 'global', 'direct'], dnsMode: ['fake-ip', 'redir-host'], otherApps: ['rules', 'direct'] };
 
 function pingTolerance(value) {

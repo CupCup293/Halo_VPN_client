@@ -64,6 +64,7 @@ const DEFAULT_SETTINGS = {
   startHidden: false, // запускаться свёрнутым в трей
   updateSubsHours: 12,
   updateViaProxy: false,
+  discordPresence: false,
   autoUpdateApp: true, // проверять релизы и автоматически обновлять установленный клиент Windows
 };
 

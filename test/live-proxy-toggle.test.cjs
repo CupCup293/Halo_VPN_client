@@ -51,3 +51,11 @@ test('failed enabling and failed rollback retain ownership and still restore the
   assert.equal(env.store.data.settings.systemProxy, false);
   assert.equal(env.proxySetByUs, true);
 });
+
+test('Discord settings save without touching the live network', async () => {
+  const { env, calls, run } = fixture();
+  env.discord = { sync: settings => calls.push(settings.discordPresence) };
+  await run({ discordPresence: true });
+  await run({ discordPresence: false });
+  assert.deepEqual(calls, ['save', true, 'save', false]);
+});
