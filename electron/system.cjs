@@ -43,6 +43,11 @@ async function setSystemProxy(enabled, port) {
   if (process.platform === 'win32') return setWindowsProxy(enabled, port);
 }
 
+async function recoverOrphanedSystemProxy(port) {
+  if (process.platform === 'win32') return setWindowsProxy.recoverOrphaned(port);
+  return false;
+}
+
 async function isAdmin() {
   if (process.platform !== 'win32') return process.getuid?.() === 0;
   return windowsTokenIsElevated(run);
@@ -193,4 +198,4 @@ async function currentUplinks() {
   return bestUplinks(await currentAdapters());
 }
 
-module.exports = { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };
+module.exports = { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, recoverOrphanedSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks };

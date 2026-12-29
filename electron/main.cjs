@@ -14,7 +14,7 @@ const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, STABLE, MAIN_RE
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { createProxyReader } = require('./proxy-snapshot.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
-const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
+const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, recoverOrphanedSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit, measureDownload } = require('./network-diagnostics.cjs');
 const { createDiagnosticSession, diagnoseHosts, parseProbeTarget, probeIp } = require('./web-diagnostics.cjs');
 const { ROUTES, routeKey, evaluateRule, previewRule } = require('./network-policy.cjs');
@@ -842,6 +842,7 @@ async function connectNow() {
   } catch (error) {
     throw new Error(`Не удалось открыть порт ${s.mixedPort}: ${error.message}`);
   }
+  if (s.systemProxy) await recoverOrphanedSystemProxy(s.mixedPort);
   if (process.platform === 'win32' && store.data.appRules.some((rule) => rule.killSwitch)) {
     await checkKillSwitchPort(s.mixedPort);
   }
@@ -904,7 +905,12 @@ function resetSession() {
 
 async function disconnectNow() {
   connected = false;
-  await shutdownConnection(restoreOwnedSystemProxy, () => core.stop(), () => { resetSession(); broadcast(); });
+  const owned = proxySetByUs;
+  const port = store.data.settings.mixedPort;
+  await shutdownConnection(restoreOwnedSystemProxy, async () => {
+    await core.stop();
+    if (owned) await recoverOrphanedSystemProxy(port);
+  }, () => { resetSession(); broadcast(); });
 }
 
 async function userDisconnect() {
@@ -2425,6 +2431,13 @@ app.whenReady().then(async () => {
     proxyRecoveryError = error.message;
   }
   store = new Store(userData);
+  if (!proxyRecoveryError && store.data.settings.systemProxy) {
+    try { await recoverOrphanedSystemProxy(store.data.settings.mixedPort); }
+    catch (error) {
+      proxyRecoveryError = error.message;
+      proxySetByUs = true;
+    }
+  }
   const resumeAfterUpdate = takeUpdateReconnect(store, app.getVersion());
   if (store.recovered) {
     setTimeout(() => notify(APP_NAME, `Файл настроек был повреждён и сброшен. Копия сохранена: ${store.recovered}`), 3000);
@@ -2448,7 +2461,11 @@ app.whenReady().then(async () => {
       send('error', { message: reason ? `Ядро остановилось: ${reason}` : 'Ядро остановилось' });
       broadcast();
       serial(async () => {
-        await restoreOwnedSystemProxy().catch((error) => send('error', { message: error.message }));
+        const owned = proxySetByUs;
+        try {
+          await restoreOwnedSystemProxy();
+          if (owned) await recoverOrphanedSystemProxy(store.data.settings.mixedPort);
+        } catch (error) { send('error', { message: error.message }); }
         retryAfterCoreExit(generation);
       });
     }

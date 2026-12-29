@@ -1,5 +1,6 @@
 // Preserve the Windows user's proxy settings for the lifetime of Halo's ownership.
 const path = require('node:path');
+const net = require('node:net');
 const names = ['ProxyServer', 'ProxyOverride', 'ProxyEnable'];
 const value = (type, data) => ({ type, data });
 const same = (a, b) => a?.type === b?.type && a?.data === b?.data;
@@ -53,6 +54,23 @@ function createProxyLeaseStorage(fs, file) {
   };
 }
 
+// Only a refused loopback TCP connection proves the listener is absent.
+function listenerClosed(port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = (closed) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      resolve(closed);
+    };
+    socket.once('connect', () => finish(false));
+    socket.once('error', (error) => finish(error.code === 'ECONNREFUSED'));
+    socket.setTimeout(600, () => finish(false));
+  });
+}
+
 function createWindowsProxy(run, key, bypass, storage) {
   let lease;
   let loaded = !storage;
@@ -101,7 +119,7 @@ function createWindowsProxy(run, key, bypass, storage) {
     lease = null;
   }
 
-  return async (enabled, port) => {
+  const setProxy = async (enabled, port) => {
     await load();
     if (!enabled) return restore();
     const current = await read();
@@ -118,12 +136,36 @@ function createWindowsProxy(run, key, bypass, storage) {
     }
     lease = { prior, last: { ...current } };
     try {
+      await save(); // Persist ownership even when the registry already equals the desired values.
       for (const name of names) if (!same(current[name], desired[name])) await change(name, desired[name]);
     } catch (error) {
       try { await restore(); } catch { /* caller reports and retries cleanup */ }
       throw error;
     }
   };
+
+  // A previous crash/older Halo build can leave precisely our proxy enabled
+  // without a journal. Never touch an active listener or a different proxy.
+  setProxy.recoverOrphaned = async (port, isClosed = listenerClosed) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    await load();
+    if (lease) return false; // Normal journal restoration is authoritative.
+    const expected = {
+      ProxyServer: value('REG_SZ', '127.0.0.1:' + port),
+      ProxyOverride: value('REG_SZ', bypass),
+      ProxyEnable: value('REG_DWORD', '1'),
+    };
+    const first = await read();
+    if (!matches(first, expected) || !await isClosed(port)) return false;
+    // Re-read after the asynchronous probe; another app/user may have changed it.
+    const current = await read();
+    if (!matches(current, expected)) return false;
+    lease = { prior: { ...current, ProxyEnable: value('REG_DWORD', '0') }, last: { ...current } };
+    await save();
+    await restore();
+    return true;
+  };
+  return setProxy;
 }
 
 module.exports = { createWindowsProxy, createProxyLeaseStorage };
