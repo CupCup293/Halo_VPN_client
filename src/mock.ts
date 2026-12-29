@@ -50,6 +50,7 @@ export function installMock() {
     settings: {
       mode: 'blocked',
       tun: true,
+      gameCompatibility: false,
       systemProxy: true,
       mixedPort: 7890,
       allowLan: false,

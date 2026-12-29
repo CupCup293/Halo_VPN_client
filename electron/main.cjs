@@ -13,6 +13,7 @@ const { startConnection, waitForLocalListeners, shutdownConnection } = require('
 const { buildConfig, toYaml, uniqueNames, CATEGORIES, VPN, AUTO, STABLE, MAIN_RESERVE, KILL_SWITCH_PORT, IP_CHECK, TEST_URL, adapterFor } = require('./config.cjs');
 const { PROBE_GROUP_PREFIX, mainSelection, probeQueue } = require('./exit-routing.cjs');
 const { createProxyReader } = require('./proxy-snapshot.cjs');
+const { GAME_PROCESSES, gameCompatibilityRules, activeGameNames } = require('./game-compatibility.cjs');
 const { fetchSubscription } = require('./subscription.cjs');
 const { setLinuxAutostart, setSystemProxy, recoverWindowsProxy, recoverOrphanedSystemProxy, isAdmin, hasLinuxTunCapability, relaunchAsAdmin, runningProcesses, installedApps, detectConflicts, foreignProxy, physicalInterface, currentUplinks, currentAdapters, bestUplinks } = require('./system.cjs');
 const { CHANNELS, connectionProcess, observedRoute, freePort, probeExit, measureDownload } = require('./network-diagnostics.cjs');
@@ -105,6 +106,7 @@ let exitPorts = [];
 let exitCatalog = null;
 let exitRun = null;
 let activeObservations = new Map();
+let activeGameConnections = [];
 const appObservations = new Map();
 let decisions = {};
 let health = {};
@@ -167,6 +169,8 @@ function publicState() {
     selectedNode: selectedNodeFor(store.activeProfile),
     mainExit: currentNode,
     settings: d.settings,
+    gameCompatibility: { supported: GAME_PROCESSES.map(([name]) => name),
+      active: connected && d.settings.tun && d.settings.gameCompatibility ? activeGameConnections : [] },
     appRules: d.appRules,
     userSites: d.userSites,
     categories: Object.fromEntries(Object.entries(CATEGORIES).map(([id, c]) => [id, c.title])),
@@ -259,7 +263,7 @@ function currentConfig() {
       proxies: profile ? profile.proxies : [],
       preferredSubscription: profile?.id === MERGED ? preferredSubscription : null,
       selectedNode: selectedNodeFor(profile),
-      settings: store.data.settings,
+      settings: { ...store.data.settings, gameCompatibility: process.platform === 'win32' && store.data.settings.gameCompatibility },
       appRules,
       routingRules: rules.map((rule) => {
         const decision = evaluateRule(rule, context, decisions[rule.process.toLowerCase()]);
@@ -606,6 +610,14 @@ async function sampleConnections(request) {
     if (appObservations.size > 500) appObservations.delete(appObservations.keys().next().value);
   }
   activeObservations = seen;
+  // Use the existing connection sample, not a second service/process scanner.
+  const nextGames = process.platform === 'win32' && store.data.settings.gameCompatibility
+    ? activeGameNames(connections, gameCompatibilityRules(store.data.settings, store.data.appRules, effectiveRules(store.data)),
+      appliedConfig?.rules || []) : [];
+  if (nextGames.join('\n') !== activeGameConnections.join('\n')) {
+    activeGameConnections = nextGames;
+    broadcast();
+  }
   const sample = sampleTraffic(store.data.trafficUsage, trafficBaseline, connections);
   trafficBaseline = sample.baseline;
   if (sample.days !== store.data.trafficUsage) {
@@ -890,6 +902,7 @@ async function connectNow() {
 function resetSession() {
   connectionRead = null;
   activeObservations.clear();
+  activeGameConnections = [];
   appObservations.clear();
   trafficBaseline.clear();
   if (trafficDirty) {

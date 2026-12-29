@@ -1,6 +1,7 @@
 // Сборка итогового конфига mihomo из подписки, настроек и правил приложений.
 const yaml = require('js-yaml');
 const { createHash } = require('node:crypto');
+const { gameCompatibilityRules } = require('./game-compatibility.cjs');
 
 const VPN = 'VPN';
 const AUTO = 'Авто · лучший';
@@ -48,6 +49,7 @@ const DEFAULT_CATEGORIES = { rkn: true, youtube: true, meta: true, twitter: true
 const DEFAULT_SETTINGS = {
   mode: 'blocked', // blocked | except-ru | global | direct
   tun: false,
+  gameCompatibility: false, // opt-in automatic direct routes for known games
   systemProxy: true,
   mixedPort: 7890,
   allowLan: false,
@@ -127,7 +129,7 @@ function appVpnRules(processName, target = VPN) {
   return [`PROCESS-NAME,${processName},${target}`, `AND,((PROCESS-NAME,${processName}),(NETWORK,UDP)),REJECT`];
 }
 
-function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, adapters = [] }) {
+function buildRules({ settings, appRules = [], protectedAppRules = appRules, userSites = [], uplinks = {}, adapters = [] }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, categories: { ...DEFAULT_CATEGORIES, ...(settings?.categories || {}) } };
   const rules = [];
 
@@ -162,6 +164,9 @@ function buildRules({ settings, appRules = [], userSites = [], uplinks = {}, ada
 
   // 4. Блокировка рекламы.
   if (s.adblock) rules.push('GEOSITE,category-ads-all,REJECT');
+
+  // Transparent per-flow direct rules only after explicit app/site policy and adblock.
+  rules.push(...gameCompatibilityRules(s, appRules, protectedAppRules));
 
   // 5. Режим.
   const ruleApps = appRules.filter((r) => r.action === 'rules').map((r) => r.process);
@@ -291,6 +296,7 @@ function buildConfig({ proxies, preferredSubscription, selectedNode, settings, a
       settings: s,
       appRules: routingRules.map((rule) => rule.vpnNode && !names.includes(rule.vpnNode)
         ? { ...rule, vpnNode: undefined, policyBlocked: true } : rule),
+      protectedAppRules: appRules,
       userSites, uplinks, adapters,
     }),
   };

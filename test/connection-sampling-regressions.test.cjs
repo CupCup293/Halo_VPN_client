@@ -2,21 +2,25 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { sampleTraffic, trafficTotals, localDay } = require('../electron/traffic-usage.cjs');
+const { activeGameNames, gameCompatibilityRules } = require('../electron/game-compatibility.cjs');
 
 const source = fs.readFileSync(require.resolve('../electron/main.cjs'), 'utf8');
-function fixture() {
+function fixture(gameCompatibility = false) {
   const reading = source.slice(source.indexOf('function readConnections()'), source.indexOf('function refreshAppNetwork('));
   const reset = source.slice(source.indexOf('function resetSession()'), source.indexOf('async function disconnectNow('));
   const requests = [];
   const core = { running: true, api: () => new Promise((resolve) => requests.push(resolve)) };
-  return new Function('core', 'requests', 'sampleTraffic', `
+  return new Function('core', 'requests', 'sampleTraffic', 'gameCompatibility', 'activeGameNames', 'gameCompatibilityRules', 'process', `
     let connectionRead = null, connected = true, connectedAt = 1, trafficDirty = false;
-    let trafficBaseline = new Map(), activeObservations = new Map();
-    let health, exitCatalog, vpnExit, currentNode, appliedConfig;
+    let trafficBaseline = new Map(), activeObservations = new Map(), activeGameConnections = [];
+    let health, exitCatalog, vpnExit, currentNode;
     const appObservations = new Map();
-    const store = { data: { trafficUsage: {} }, save() {} };
+    const store = { data: { trafficUsage: {}, settings: { tun: true, gameCompatibility }, appRules: [] }, save() {} };
+    const effectiveRules = () => [];
+    const appliedConfig = { rules: gameCompatibilityRules(store.data.settings) };
+    const broadcast = () => {};
     const connectionProcess = ({ process }) => process;
-    const observedRoute = () => ({ kind: 'vpn', observedAt: Date.now() });
+    const observedRoute = (c) => ({ kind: c.chains?.[0] === 'DIRECT' ? 'direct' : 'vpn', rule: c.rule, rulePayload: c.rulePayload, observedAt: Date.now() });
     ${reading}
     ${reset}
     return {
@@ -25,8 +29,9 @@ function fixture() {
       disconnecting() { connected = false; },
       days: () => store.data.trafficUsage,
       observations: () => [...activeObservations.keys()],
+      games: () => activeGameConnections,
     };
-  `)(core, requests, sampleTraffic);
+  `)(core, requests, sampleTraffic, gameCompatibility, activeGameNames, gameCompatibilityRules, {platform:'win32'});
 }
 
 const response = (id, upload) => ({ connections: [{ id, process: 'browser.exe', upload, download: 0 }] });
@@ -57,4 +62,13 @@ test('a result arriving during disconnect cannot restore observations or add tra
   assert.deepEqual(await old, { connections: [] });
   assert.deepEqual(f.observations(), []);
   assert.deepEqual(f.days(), {});
+});
+
+test('game activity follows existing native connection observations and never leaks across an old session', async()=>{
+  const f=fixture(true);
+  const game={connections:[{id:'game',process:'cs2.exe',rule:'ProcessName',rulePayload:'cs2.exe',chains:['DIRECT'],upload:1,download:0}]};
+  let current=f.read();f.requests[0](game);await current;assert.deepEqual(f.games(),['Counter-Strike 2']);
+  const old=f.read();f.reset();f.connect();assert.deepEqual(f.games(),[]);
+  current=f.read();f.requests[1](game);assert.deepEqual(await old,{connections:[]});assert.deepEqual(f.games(),[]);
+  f.requests[2](response('browser',2));await current;assert.deepEqual(f.games(),[]);
 });

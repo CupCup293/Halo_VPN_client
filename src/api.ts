@@ -48,6 +48,7 @@ export interface NetworkEvent {
 export interface Settings {
   mode: Mode;
   tun: boolean;
+  gameCompatibility?: boolean;
   systemProxy: boolean;
   mixedPort: number;
   allowLan: boolean;
@@ -177,6 +178,7 @@ export interface State {
   selectedNode?: string | null;
   mainExit?: string | null;
   settings: Settings;
+  gameCompatibility?: { supported: string[]; active: string[] };
   appRules: AppRule[];
   userSites: UserSite[];
   categories: Record<string, string>;

@@ -50,6 +50,21 @@ export function Settings() {
               <Toggle on={s.tun} onChange={(tun) => set({ tun })} />
             </Row>
             {windows && <ServiceRow />}
+            {windows && (
+              <Row title="Игровой режим совместимости" hint={s.tun
+                ? 'Известные игры подключаются напрямую автоматически; личные правила и блокировки важнее. Не скрывает VPN и не гарантирует отсутствие банов.'
+                : 'Для автоматических маршрутов игр включите TUN.'}>
+                <div className="col gap" title={state.gameCompatibility?.supported.join(', ')}>
+                  <Toggle on={!!s.gameCompatibility} disabled={!s.tun && !s.gameCompatibility}
+                    onChange={(gameCompatibility) => set({ gameCompatibility })} />
+                  {s.gameCompatibility && s.tun && (
+                    <small className="muted">{!state.connected ? 'При подключении VPN'
+                      : state.gameCompatibility?.active.length ? `Напрямую: ${state.gameCompatibility.active.join(', ')}`
+                      : 'Ожидание игрового трафика'}</small>
+                  )}
+                </div>
+              </Row>
+            )}
             <Row title="Умный резерв" hint="Если выбранный сервер недоступен, новые соединения пойдут через рабочий VPN-узел">
               <Toggle on={s.smartReserve} onChange={(smartReserve) => set({ smartReserve })} />
             </Row>
