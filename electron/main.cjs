@@ -1,5 +1,5 @@
 // Главный процесс Halo: окно, трей, подписки, ядро mihomo и связь с интерфейсом.
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, dialog, session, shell, clipboard, net } = require('electron');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
@@ -328,7 +328,7 @@ function withAvailableGeo(cfg) {
 
 /** Обновление приложения использует текущий маршрут, не переключаясь на прямой. */
 const networkFetch = createUpdateFetch((partition) => session.fromPartition(partition),
-  () => connected ? store.data.settings.mixedPort : null);
+  () => connected ? store.data.settings.mixedPort : null, (options) => net.request(options));
 
 function geoNetworkFetch() {
   return geoFetch((partition) => session.fromPartition(partition),

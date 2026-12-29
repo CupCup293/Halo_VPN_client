@@ -150,12 +150,22 @@ function releaseInfo(release, { offline = false } = {}) {
 // or a different repository: accept only GitHub's canonical stable tag redirect.
 async function publicRelease(doFetch, repo, current, { offline, canInstall, signal }) {
   const base = `https://github.com/${repo}/releases`;
-  const response = await doFetch(`${base}/latest`, { method: 'HEAD', signal, redirect: 'follow', cache: 'no-store' });
-  if (!response.ok) throw httpIssue(response);
-  cancelBody(response);
+  const latestUrl = `${base}/latest`;
+  let final;
+  if (typeof doFetch.releaseRedirect === 'function') {
+    // Electron's native redirect event gives a real Location even if the
+    // Fetch Response.url is empty. Do not follow or trust a foreign target.
+    const response = await doFetch.releaseRedirect(latestUrl, { signal });
+    if (response.status >= 400) throw httpIssue(response);
+    if ([301, 302, 303, 307, 308].includes(response.status)) final = response.location;
+  } else {
+    const response = await doFetch(latestUrl, { method: 'HEAD', signal, redirect: 'follow', cache: 'no-store' });
+    if (!response.ok) throw httpIssue(response);
+    cancelBody(response);
+    final = response.url;
+  }
   const prefix = `${base}/tag/`;
-  const final = response.url;
-  const tag = final?.startsWith(prefix) ? final.slice(prefix.length) : '';
+  const tag = typeof final === 'string' && final.startsWith(prefix) ? final.slice(prefix.length) : '';
   if (!/^v?\d+\.\d+\.\d+$/.test(tag)) throw new UpdateIssue('INVALID_RELEASE', 'GitHub не вернул адрес стабильного релиза.');
   const version = parseVersion(tag)?.join('.');
   if (!version) throw new UpdateIssue('INVALID_VERSION', 'GitHub вернул некорректный номер версии.');
