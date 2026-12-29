@@ -1,7 +1,9 @@
 const { win32 } = require('node:path');
 
 const TOOL_NAME = /^(?:(?:unins|uninst)(?:all|\d*)|uninstall|setup|installer|update(?:r)?|vc_redist(?:\.[a-z0-9]+)?|helper|service)\.exe$/i;
-const SYSTEM_PROCESS = /^(svchost|conhost|RuntimeBroker|dllhost|sihost|ctfmon|smartscreen)\.exe$/i;
+const SYSTEM_PROCESS = /^(svchost|conhost|RuntimeBroker|dllhost|sihost|ctfmon|smartscreen|smss|csrss|wininit|winlogon|services|lsass|fontdrvhost|audiodg|dwm|lsaiso|System|Registry|Idle|Memory Compression)\.exe$/i;
+const socketCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+const addKnown = (a, b) => a === null || b === null ? null : a + b;
 
 function decodeWindowsRows(output) {
   const text = output.replace(/^\ufeff/, '').trim();
@@ -39,21 +41,39 @@ function collectApplicationRows(output, fields, env = process.env) {
   const byName = new Map();
   for (const row of decodeWindowsRows(output)) {
     const file = exePath(row?.[fields.path], variables);
-    if (!file) continue;
-    const process = win32.basename(file);
+    const raw = row?.[fields.name];
+    const label = typeof raw === 'string' ? raw.trim() : '';
+    // Windows can expose a process name without granting access to its path.
+    // Keep it visible, as a read-only observation, without inventing a path.
+    if (!file && (fields.kind !== 'running' || !/^[^,()\\/\r\n\0]+\.exe$/i.test(label))) continue;
+    const process = file ? win32.basename(file) : label;
     const key = process.toLowerCase();
     if (fields.kind === 'running') {
       if (SYSTEM_PROCESS.test(process)) continue;
-      const location = win32.dirname(file).toLowerCase();
-      if (location === root + '\\system32' || location.startsWith(root + '\\system32\\') ||
-          location === root + '\\syswow64' || location.startsWith(root + '\\syswow64\\')) continue;
+      if (file) {
+        const location = win32.dirname(file).toLowerCase();
+        if (location === root + '\\system32' || location.startsWith(root + '\\system32\\') ||
+            location === root + '\\syswow64' || location.startsWith(root + '\\syswow64\\')) continue;
+      }
     } else if (TOOL_NAME.test(process)) {
       continue;
     }
-    const raw = row?.[fields.name];
-    const label = typeof raw === 'string' ? raw.trim() : '';
-    const name = label.replace(/\s+\(?(x64|64-bit|x86)\)?$/i, '').trim() || win32.basename(process, '.exe');
-    if (!byName.has(key)) byName.set(key, { name, process, path: file });
+    const display = fields.kind === 'running' ? label.replace(/\.exe$/i, '') : label;
+    const name = display.replace(/\s+\(?(x64|64-bit|x86)\)?$/i, '').trim() || win32.basename(process, '.exe');
+    const item = { name, process, ...(file ? { path: file } : { readOnly: true }) };
+    if (fields.kind === 'running') {
+      item.tcpEstablished = socketCount(row.TcpEstablished);
+      item.udpEndpoints = socketCount(row.UdpEndpoints);
+    }
+    const previous = byName.get(key);
+    if (!previous) byName.set(key, item);
+    else if (fields.kind === 'running') {
+      // Same executable name may represent several PIDs. Count all, prefer a
+      // genuine resolved path, and keep unknown counts explicitly unknown.
+      byName.set(key, { ...(previous.path ? previous : item),
+        tcpEstablished: addKnown(previous.tcpEstablished, item.tcpEstablished),
+        udpEndpoints: addKnown(previous.udpEndpoints, item.udpEndpoints) });
+    }
   }
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name) || a.process.localeCompare(b.process));
 }
@@ -105,7 +125,7 @@ function createApplicationCatalog({ running, installed, loadIcon, now = Date.now
     if (reads.has(kind)) return reads.get(kind);
     const query = kind === 'running' ? running : installed;
     const done = Promise.resolve().then(query).then(async (rows) => Promise.all(rows.map(async (row) => {
-      const icon = await iconFor(row.path);
+      const icon = row.path ? await iconFor(row.path) : undefined;
       return icon ? { ...row, icon } : row;
     }))).finally(() => reads.delete(kind));
     reads.set(kind, done);

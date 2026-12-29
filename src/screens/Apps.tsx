@@ -9,9 +9,13 @@ import { useHalo } from '../store';
 interface RunningApp {
   name: string;
   process: string;
-  path: string;
+  path?: string;
   icon?: string;
+  readOnly?: boolean;
+  tcpEstablished?: number | null;
+  udpEndpoints?: number | null;
 }
+type AppListRow = AppRule & Pick<RunningApp, 'readOnly' | 'tcpEstablished' | 'udpEndpoints'>;
 
 type InventoryTab = 'installed' | 'running';
 type AppsTab = 'saved' | InventoryTab;
@@ -125,7 +129,7 @@ export function Apps() {
   const phase = tab === 'saved' ? 'ready' : currentInventory?.revision === listRevision ? currentInventory.phase : 'loading';
   const external = currentInventory?.rows;
   const cached = tab !== 'saved' && phase !== 'ready' && Boolean(external);
-  const source: AppRule[] =
+  const source: AppListRow[] =
     tab === 'saved'
       ? rules.map((r) => ({ ...r }))
       : (external || []).map((a) => ({ ...a, action: savedRules.get(a.process.toLowerCase())?.action || ('rules' as AppAction) }));
@@ -173,6 +177,10 @@ export function Apps() {
         </button>
       </div>
 
+      {tab === 'running' && (
+        <p className="muted">Снимок Windows: TCP — установленные соединения, UDP — открытые сокеты. Это не измерение трафика Halo. Если путь недоступен, процесс показан только для просмотра.</p>
+      )}
+
       {cached && (
         <p className="muted" role="status">
           {phase === 'failed' ? 'Не удалось обновить список. Показаны предыдущие данные.' : 'Обновляю список. Пока показаны предыдущие данные.'}
@@ -198,14 +206,25 @@ export function Apps() {
                   <b className="app-name ellipsis">{a.name}</b>
                   <span className="mono muted grow ellipsis">{a.process}</span>
                   {state.connected && state.decisions?.[a.process.toLowerCase()]?.action === 'block' && <span className="muted">Заблокировано</span>}
-                  <Segmented
-                    size="sm"
-                    accentValue="vpn"
-                    value={a.action}
-                    options={optionsFor(a.action).map((option) => cached ? { ...option, disabled: true } : option)}
-                    allowReselect={!savedRules.has(a.process.toLowerCase())}
-                    onChange={(v) => cached ? undefined : setAction(a, v)}
-                  />
+                  {tab === 'running' && (
+                    <span className="muted mono" title="Сокеты Windows, не объём трафика и не подтверждение маршрута через Halo">
+                      TCP {a.tcpEstablished ?? '—'} · UDP {a.udpEndpoints ?? '—'}
+                    </span>
+                  )}
+                  {a.readOnly ? (
+                    <span className="muted" title="Windows не предоставила путь к исполняемому файлу; только наблюдение">
+                      Только просмотр
+                    </span>
+                  ) : (
+                    <Segmented
+                      size="sm"
+                      accentValue="vpn"
+                      value={a.action}
+                      options={optionsFor(a.action).map((option) => cached ? { ...option, disabled: true } : option)}
+                      allowReselect={!savedRules.has(a.process.toLowerCase())}
+                      onChange={(v) => cached ? undefined : setAction(a, v)}
+                    />
+                  )}
                   {tab === 'saved' && (
                     <>
                       <button className="icon-btn" onClick={() => toggleRuleSettings(a.process)} aria-expanded={settingsProcess === a.process} aria-label={`Настройки ${a.name}`} title="Настройки правила">

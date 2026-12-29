@@ -74,10 +74,15 @@ function relaunchAsAdmin(exePath, args) {
 /** Запущенные процессы с окнами/сетью: [{ name, path }] без дублей. */
 async function runningProcesses() {
   if (process.platform !== 'win32') return [];
-  const out = await run('powershell', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    'Get-Process | Where-Object { $_.Path } | Select-Object -Property ProcessName,Path | ConvertTo-Json -Compress',
-  ], 12000);
+  // Standard Windows inventory and socket counts only. No packet capture,
+  // process handles or elevation. A denied socket query remains unknown.
+  const script = [
+    '$tcp=@{}; $udp=@{}; $tcpOk=$true; $udpOk=$true',
+    "try { Get-NetTCPConnection -ErrorAction Stop | Where-Object State -eq 'Established' | ForEach-Object { $k=[int]$_.OwningProcess; $tcp[$k]=1+[int]$tcp[$k] } } catch { $tcpOk=$false }",
+    'try { Get-NetUDPEndpoint -ErrorAction Stop | ForEach-Object { $k=[int]$_.OwningProcess; $udp[$k]=1+[int]$udp[$k] } } catch { $udpOk=$false }',
+    "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $k=[int]$_.ProcessId; [pscustomobject]@{ProcessName=$_.Name;Path=$_.ExecutablePath;TcpEstablished=$(if($tcpOk){[int]$tcp[$k]}else{$null});UdpEndpoints=$(if($udpOk){[int]$udp[$k]}else{$null})} } | ConvertTo-Json -Compress",
+  ].join('; ');
+  const out = await run('powershell', ['-NoProfile','-NonInteractive','-Command',script], 15000);
   return runningRows(out);
 }
 

@@ -11,6 +11,7 @@ const GAME_PROCESSES = Object.freeze([
   ['Rainbow Six Siege', 'RainbowSix.exe'],
   ['Rocket League', 'RocketLeague.exe'],
   ['GTA V', 'GTA5.exe'],
+  ['Rust', 'RustClient.exe'],
 ]);
 function gameCompatibilityRules(settings, ...ruleSets) {
   if (settings?.gameCompatibility !== true || settings?.tun !== true) return [];
